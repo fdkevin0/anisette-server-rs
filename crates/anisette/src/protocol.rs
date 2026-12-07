@@ -1,7 +1,7 @@
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, fmt};
+use std::{collections::BTreeMap, fmt, num::NonZeroU64};
 
 pub const DSID: i64 = -2;
 pub const ADI_ERR_NOT_PROVISIONED: i32 = -45061;
@@ -16,6 +16,14 @@ pub const OP_FREE: u32 = 0x3e58e7f9;
 pub const MAX_STATE_BYTES: usize = 3 * 1024 * 1024;
 /// Allows a maximum Base64 state plus 4 KiB for JSON and protocol fields.
 pub const MAX_MESSAGE_BYTES: usize = MAX_STATE_BYTES.div_ceil(3) * 4 + 4096;
+pub const MAX_HEADER_BYTES: usize = 512;
+pub const MAX_SERIAL_BYTES: usize = 64;
+
+/// Header metadata uses printable ASCII, including spaces.
+#[must_use]
+pub fn valid_header_value(value: &str, max_bytes: usize) -> bool {
+    !value.is_empty() && value.len() <= max_bytes && value.bytes().all(|b| (32..=126).contains(&b))
+}
 
 /// Verifies that `bytes` match an expected lowercase hex SHA-256 digest.
 #[must_use]
@@ -246,9 +254,19 @@ pub struct StartMessage {
 pub struct EndMessage {
     pub ptm: String,
     pub tk: String,
-    /// Optional Apple routing override (required on backends without a static V3 fallback, currently macOS); standard V3 clients omit this field.
+    /// Optional routing from Apple's finish response. Standard V3 clients omit this field.
     #[serde(default, rename = "X-Apple-I-MD-RINFO", deserialize_with = "routing")]
     pub routing: Option<u64>,
+}
+
+/// Parses the digits-only, positive decimal routing accepted on the wire and in configuration.
+#[must_use]
+pub fn parse_decimal_routing(value: &str) -> Option<NonZeroU64> {
+    if value.bytes().all(|b| b.is_ascii_digit()) {
+        value.parse().ok()
+    } else {
+        None
+    }
 }
 
 fn routing<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
@@ -259,16 +277,11 @@ fn routing<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Err
         Decimal(String),
     }
     let value = match Number::deserialize(d)? {
-        Number::Integer(n) => n,
-        Number::Decimal(s) if !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()) => {
-            s.parse().map_err(serde::de::Error::custom)?
-        }
-        _ => return Err(serde::de::Error::custom("invalid routing")),
-    };
-    if value == 0 {
-        return Err(serde::de::Error::custom("zero routing"));
+        Number::Integer(n) => NonZeroU64::new(n),
+        Number::Decimal(s) => parse_decimal_routing(&s),
     }
-    Ok(Some(value))
+    .ok_or_else(|| serde::de::Error::custom("invalid routing"))?;
+    Ok(Some(value.get()))
 }
 #[derive(Debug, Deserialize)]
 pub struct HeadersRequest {
@@ -353,4 +366,6 @@ pub struct V1Headers<'a> {
     pub client_info: &'a str,
     #[serde(rename = "User-Agent")]
     pub user_agent: &'a str,
+    #[serde(rename = "X-Apple-Client-App-Name")]
+    pub client_app_name: &'a str,
 }

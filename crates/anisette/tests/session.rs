@@ -79,6 +79,19 @@ fn begin(s: &mut Session<Fake>, calls: &Rc<RefCell<Calls>>, fail: &'static str) 
 fn start(s: &mut Session<Fake>, calls: &Rc<RefCell<Calls>>) -> Value {
     send(s, json!({"spim":"cw=="}), calls, "")
 }
+
+#[test]
+fn provisioning_context_supports_dynamic_dispatch() {
+    let mut fake = Fake {
+        calls: Rc::default(),
+        fail: "",
+    };
+    let context: &mut dyn ProvisioningContext<Error = &'static str> = &mut fake;
+    assert_eq!(context.start(b"s").unwrap(), b"c");
+    context.cancel();
+    assert_eq!(fake.calls.borrow().cancel, 1);
+}
+
 #[test]
 fn handshake_is_ordered_and_success_drops_without_cancel() {
     let calls = Rc::default();

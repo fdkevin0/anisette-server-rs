@@ -1,5 +1,7 @@
 //! Apple device provisioning over HTTPS. Never accepts Apple account credentials.
-use crate::protocol::decode_binary;
+use crate::protocol::{
+    ClientInfo, Identifier, MAX_HEADER_BYTES, MAX_SERIAL_BYTES, decode_binary, valid_header_value,
+};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use plist::{Dictionary, Value};
 use reqwest::{
@@ -125,38 +127,82 @@ pub struct FinishData {
     pub tk: Vec<u8>,
     pub routing: u64,
 }
-impl Exchange {
-    /// Contacts Apple to obtain start data for one device provisioning exchange.
-    ///
-    /// # Errors
-    /// Returns an error for invalid profile headers, transport failures, untrusted endpoints, or invalid Apple responses.
-    pub fn start(
-        identifier: [u8; 16],
-        profile: crate::protocol::ClientInfo<'_>,
-    ) -> Result<(Self, Vec<u8>)> {
-        let device = crate::protocol::Identifier::from_bytes(identifier).uuid();
+pub const DEFAULT_SERIAL: &str = "0";
+pub const DEFAULT_CLIENT_APP_NAME: &str = "Setup";
+
+/// Static fields accepted by the Apple device exchange.
+#[derive(Clone, Copy)]
+pub struct ProvisioningHeaders<'a> {
+    pub profile: ClientInfo<'a>,
+    pub serial: &'a str,
+    pub client_app_name: &'a str,
+}
+
+impl ProvisioningHeaders<'_> {
+    fn for_device(self, identifier: [u8; 16]) -> Result<HeaderMap> {
+        let device = Identifier::from_bytes(identifier).uuid();
         let lu = local_user_id(identifier);
         let mut headers = HeaderMap::new();
-        for (name, value) in [
-            ("X-Mme-Device-Id", device.as_str()),
-            ("X-Apple-I-MD-LU", lu.as_str()),
-            ("X-Apple-I-SRL-NO", "0"),
-            ("X-MMe-Client-Info", profile.client_info),
-            ("User-Agent", profile.user_agent),
-            ("X-Apple-Client-App-Name", "Setup"),
-            ("Content-Type", "application/x-www-form-urlencoded"),
+        for (name, value, limit) in [
+            ("X-Mme-Device-Id", device.as_str(), MAX_HEADER_BYTES),
+            ("X-Apple-I-MD-LU", lu.as_str(), MAX_HEADER_BYTES),
+            ("X-Apple-I-SRL-NO", self.serial, MAX_SERIAL_BYTES),
+            (
+                "X-MMe-Client-Info",
+                self.profile.client_info,
+                MAX_HEADER_BYTES,
+            ),
+            ("User-Agent", self.profile.user_agent, MAX_HEADER_BYTES),
+            (
+                "X-Apple-Client-App-Name",
+                self.client_app_name,
+                MAX_HEADER_BYTES,
+            ),
+            (
+                "Content-Type",
+                "application/x-www-form-urlencoded",
+                MAX_HEADER_BYTES,
+            ),
         ] {
-            if value.len() > 512 || !value.bytes().all(|b| (32..127).contains(&b)) {
+            if !valid_header_value(value, limit) {
                 return Err("invalid provisioning header".into());
             }
             let mut value = HeaderValue::from_str(value)?;
             value.set_sensitive(true);
             headers.insert(HeaderName::from_bytes(name.as_bytes())?, value);
         }
+        Ok(headers)
+    }
+}
+
+impl Exchange {
+    /// Contacts Apple to obtain start data for one device provisioning exchange.
+    ///
+    /// # Errors
+    /// Returns an error for invalid profile headers, transport failures, untrusted endpoints, or invalid Apple responses.
+    pub fn start(identifier: [u8; 16], profile: ClientInfo<'_>) -> Result<(Self, Vec<u8>)> {
+        Self::start_with_headers(
+            identifier,
+            ProvisioningHeaders {
+                profile,
+                serial: DEFAULT_SERIAL,
+                client_app_name: DEFAULT_CLIENT_APP_NAME,
+            },
+        )
+    }
+
+    /// Starts an Apple device exchange with the supplied static header values.
+    ///
+    /// # Errors
+    /// Returns an error for invalid headers, transport failures, untrusted endpoints, or invalid responses.
+    pub fn start_with_headers(
+        identifier: [u8; 16],
+        headers: ProvisioningHeaders<'_>,
+    ) -> Result<(Self, Vec<u8>)> {
         // Apple's provisioning root is absent from common Linux trust stores.
         let client = Client::builder()
             .tls_certs_merge([APPLE_ROOT_CA.clone()])
-            .default_headers(headers)
+            .default_headers(headers.for_device(identifier)?)
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(20))
             .redirect(redirect::Policy::none())
@@ -212,7 +258,30 @@ impl Exchange {
 
 #[cfg(test)]
 mod tests {
-    use super::{Dictionary, Value, endpoint};
+    use super::{ClientInfo, Dictionary, ProvisioningHeaders, Value, endpoint};
+
+    #[test]
+    fn apple_exchange_uses_selected_headers_and_derives_device_fields() {
+        let configured = ProvisioningHeaders {
+            profile: ClientInfo {
+                client_info: "<Selected>",
+                user_agent: "Selected/1",
+            },
+            serial: "configured serial",
+            client_app_name: "Configured App",
+        };
+        let headers = configured.for_device([9; 16]).unwrap();
+        assert_eq!(headers["X-MMe-Client-Info"], "<Selected>");
+        assert_eq!(headers["User-Agent"], "Selected/1");
+        assert_eq!(headers["X-Apple-I-SRL-NO"], "configured serial");
+        assert_eq!(headers["X-Apple-Client-App-Name"], "Configured App");
+        assert_eq!(
+            headers["X-Mme-Device-Id"],
+            super::Identifier::from_bytes([9; 16]).uuid()
+        );
+        assert_eq!(headers["X-Apple-I-MD-LU"], super::local_user_id([9; 16]));
+        assert!(headers.values().all(|value| value.is_sensitive()));
+    }
     #[test]
     fn lookup_cannot_redirect_provisioning_to_untrusted_endpoints() {
         for url in [

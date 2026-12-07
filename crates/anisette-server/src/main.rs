@@ -1,4 +1,5 @@
 mod backend;
+mod config;
 mod http;
 #[cfg(test)]
 mod live_tests;
@@ -52,13 +53,14 @@ fn main() -> ExitCode {
 }
 
 fn run(args: Args) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let config = config::RuntimeConfig::from_env()?;
     let path = args.binary_path();
     let assets = Arc::new(args.backend.load(path)?);
     if args.check {
         println!("{} backend binaries verified", assets.name());
         return Ok(());
     }
-    let registry = backend::Registry::start(assets, &args.state_dir)?;
+    let registry = backend::Registry::start(assets, &args.state_dir, config)?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .max_blocking_threads(8)

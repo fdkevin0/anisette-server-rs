@@ -1,4 +1,6 @@
-use anisette::protocol::{MAX_STATE_BYTES, decode_binary};
+use anisette::protocol::{
+    MAX_HEADER_BYTES, MAX_SERIAL_BYTES, MAX_STATE_BYTES, decode_binary, valid_header_value,
+};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 #[cfg(unix)]
@@ -38,14 +40,11 @@ impl HeaderIdentity {
             return Err(invalid("invalid saved local UUID header"));
         }
         for (value, max) in [
-            (&self.serial, 64),
-            (&self.client_info, 512),
-            (&self.user_agent, 512),
+            (&self.serial, MAX_SERIAL_BYTES),
+            (&self.client_info, MAX_HEADER_BYTES),
+            (&self.user_agent, MAX_HEADER_BYTES),
         ] {
-            if value.is_empty()
-                || value.len() > max
-                || !value.bytes().all(|b| (32..127).contains(&b))
-            {
+            if !valid_header_value(value, max) {
                 return Err(invalid("invalid saved identity header"));
             }
         }

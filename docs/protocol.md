@@ -33,8 +33,24 @@ server closes connection
 
 ## V1 response fields
 
-`GET /` returns a JSON object with:
-`X-Apple-I-Client-Time`, `X-Apple-I-MD`, `X-Apple-I-MD-M`, `X-Apple-I-MD-RINFO`, `X-Apple-I-MD-LU`, `X-Apple-I-SRL-NO`, `X-MMe-Client-Info`, `X-Apple-I-TimeZone`, `X-Apple-Locale`, `X-Mme-Device-Id`, and `User-Agent`.
+`GET /` generates `X-Apple-I-MD`, `X-Apple-I-MD-M`, and `X-Apple-I-MD-RINFO` from the provisioned backend. The persisted identity supplies `X-Apple-I-MD-LU` and `X-Mme-Device-Id`. `X-Apple-I-Client-Time` is the current UTC time. These fields, provisioning tokens and ADI state have no environment overrides.
+
+| Static V1 field | Runtime environment variable | Default |
+| --- | --- | --- |
+| `X-Apple-I-SRL-NO` | `ANISETTE_SERIAL_NUMBER` | Saved serial on restore, `0` for a new identity |
+| `X-Apple-I-TimeZone` | `ANISETTE_TIMEZONE` | `UTC` |
+| `X-Apple-Locale` | `ANISETTE_LOCALE` | `en_US` |
+| `X-Apple-Client-App-Name` | `ANISETTE_CLIENT_APP_NAME` | `Setup` |
+
+`X-MMe-Client-Info` and `User-Agent` match the `client_info` and `user_agent` returned by `/v3/client_info` for the same backend. The server sends these two fields, the serial, and the app name during its Apple provisioning exchange. On V1 restore, the effective profile and serial replace the corresponding header metadata on the next save. The `identity.json` schema and backend ADI formats are unchanged.
+
+| Backend | `X-MMe-Client-Info` | `User-Agent` | V3 fallback |
+| --- | --- | --- | --- |
+| Android | `ANISETTE_ANDROID_CLIENT_INFO` | `ANISETTE_ANDROID_USER_AGENT` | `ANISETTE_ANDROID_V3_ROUTING` |
+| macOS | `ANISETTE_MACOS_CLIENT_INFO` | `ANISETTE_MACOS_USER_AGENT` | `ANISETTE_MACOS_V3_ROUTING` |
+| Windows | `ANISETTE_WINDOWS_CLIENT_INFO` | `ANISETTE_WINDOWS_USER_AGENT` | `ANISETTE_WINDOWS_V3_ROUTING` |
+
+All settings are optional and validated at startup. Header values accept printable ASCII, from 1 to 512 bytes, or up to 64 bytes for the serial. The exact compiled profiles, including the macOS `Mac OS X` token, appear in the [runtime configuration reference](operations.md#runtime-profile-and-header-reference).
 
 ## Error responses
 
@@ -55,5 +71,24 @@ server closes connection
 
 In addition to `ptm` and `tk`, the client's final provisioning message may include `"X-Apple-I-MD-RINFO"` as a positive `u64` integer or decimal string forwarded from Apple's finish-provisioning response:
 
-- **macOS**: Required because the pinned native binary leaves routing at `0` after standard `ptm`/`tk` completion and has no verified static fallback.
-- **Android and Windows**: Optional; defaults to `17106176` (`android`) or `84215040` (`windows`) when omitted, or stores the client-supplied value when provided.
+1. Use the client-supplied value when present. An invalid explicit value fails the finish message.
+2. Otherwise use non-zero native routing from the completed ADI session.
+3. Otherwise use the selected backend's configured V3 fallback.
+4. Otherwise use the compiled fallback. Android uses `17106176` (`0x01050500`), macOS uses the experimental `50660608` (`0x03050500`), and Windows uses `84215040` (`0x05050500`).
+5. Return an error if no valid routing is available.
+
+Environment routing values must contain decimal digits in the range `1` through `18446744073709551615`. A successful finish stores the resolved routing in the exported ADI state. `/v3/get_headers` prefers non-zero native routing restored from that state. Changing the fallback may therefore require a new provisioning session to observe the new value.
+
+### Docker Compose example
+
+To set the Android fallback and V1 locale for the [README Compose service](../README.md#docker-compose), add the following to `compose.override.yaml` and run `docker compose up -d`.
+
+```yaml
+services:
+  anisette:
+    environment:
+      ANISETTE_ANDROID_V3_ROUTING: "17106176"
+      ANISETTE_LOCALE: "fr_FR"
+```
+
+`GET /?backend=android` returns `X-Apple-Locale` as `fr_FR`. A standard V3 Android finish can use the configured routing when ADI returns zero. `GET /v3/client_info?backend=android` reads only the profile and can run before that backend's V1 state exists.
