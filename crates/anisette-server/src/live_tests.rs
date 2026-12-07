@@ -1,5 +1,5 @@
 //! Explicit device-only integration test; uses temporary identities and never prints secrets.
-use super::{Arc, backend, http, store};
+use super::{Arc, backend, config::RuntimeConfig, http, store};
 use anisette::provisioning::{Exchange, FinishData};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use reqwest::blocking::Client;
@@ -15,8 +15,8 @@ struct Server {
     registry: Arc<backend::Registry>,
 }
 impl Server {
-    fn start(binary: Arc<backend::Assets>, path: &std::path::Path) -> Self {
-        let registry = backend::Registry::start(binary, path).unwrap();
+    fn start(binary: Arc<backend::Assets>, path: &std::path::Path, config: RuntimeConfig) -> Self {
+        let registry = backend::Registry::start(binary, path, config).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -135,6 +135,8 @@ fn live_windows_http_restart_and_standard_v3() {
 }
 
 fn run_live(binary: &Arc<backend::Assets>, build_end: impl FnOnce(&FinishData) -> (Value, u64)) {
+    let compiled_profile = binary.backend().compiled_profile();
+    let defaults = || RuntimeConfig::from_lookup(|_| None).unwrap();
     let root = tempfile::tempdir().unwrap();
     let directory = root.path().join("device");
     let client = Client::builder()
@@ -142,15 +144,15 @@ fn run_live(binary: &Arc<backend::Assets>, build_end: impl FnOnce(&FinishData) -
         .timeout(Duration::from_secs(40))
         .build()
         .unwrap();
-    let server = Server::start(binary.clone(), &directory);
+    let server = Server::start(binary.clone(), &directory, defaults());
     let profile: Value = client
         .get(format!("{}/v3/client_info", server.url))
         .send()
         .unwrap()
         .json()
         .unwrap();
-    assert_eq!(profile["client_info"], binary.profile().client_info);
-    assert_eq!(profile["user_agent"], binary.profile().user_agent);
+    assert_eq!(profile["client_info"], compiled_profile.client_info);
+    assert_eq!(profile["user_agent"], compiled_profile.user_agent);
     let response = client.get(&server.url).send().unwrap();
     assert_eq!(response.status(), 200);
     assert_eq!(response.headers()["cache-control"], "no-store");
@@ -170,19 +172,19 @@ fn run_live(binary: &Arc<backend::Assets>, build_end: impl FnOnce(&FinishData) -
     legacy["headers"]["client_info"] = json!("<Legacy>");
     legacy["headers"]["user_agent"] = json!("legacy/1.0");
     std::fs::write(&identity_path, serde_json::to_vec(&legacy).unwrap()).unwrap();
-    let server = Server::start(binary.clone(), &directory);
+    let server = Server::start(binary.clone(), &directory, defaults());
     let restored: Value = client.get(&server.url).send().unwrap().json().unwrap();
     assert_eq!(first["X-Apple-I-MD-M"], restored["X-Apple-I-MD-M"]);
     assert_eq!(first["X-Mme-Device-Id"], restored["X-Mme-Device-Id"]);
-    assert_eq!(restored["X-MMe-Client-Info"], binary.profile().client_info);
-    assert_eq!(restored["User-Agent"], binary.profile().user_agent);
+    assert_eq!(restored["X-MMe-Client-Info"], compiled_profile.client_info);
+    assert_eq!(restored["User-Agent"], compiled_profile.user_agent);
 
     let record: Value = serde_json::from_slice(&std::fs::read(&identity_path).unwrap()).unwrap();
     assert_eq!(
         record["headers"]["client_info"],
-        binary.profile().client_info
+        compiled_profile.client_info
     );
-    assert_eq!(record["headers"]["user_agent"], binary.profile().user_agent);
+    assert_eq!(record["headers"]["user_agent"], compiled_profile.user_agent);
     let identifier: [u8; 16] = serde_json::from_value(record["identifier"].clone()).unwrap();
     let request = json!({"identifier":STANDARD.encode(identifier),"adi_pb":record["adi_pb"]});
     for _ in 0..2 {
@@ -230,7 +232,7 @@ fn run_live(binary: &Arc<backend::Assets>, build_end: impl FnOnce(&FinishData) -
     // Standard clients omit `X-Apple-I-MD-RINFO`; extended clients forward Apple's value.
     let mut id = [0; 16];
     getrandom::fill(&mut id).unwrap();
-    let (exchange, spim) = Exchange::start(id, binary.profile()).unwrap();
+    let (exchange, spim) = Exchange::start(id, compiled_profile).unwrap();
     let mut ws = socket(&server);
     assert_eq!(read(&mut ws)["result"], "GiveIdentifier");
     send(&mut ws, json!({"identifier":STANDARD.encode(id)}));
@@ -263,6 +265,37 @@ fn run_live(binary: &Arc<backend::Assets>, build_end: impl FnOnce(&FinishData) -
             Some(expected_routing)
         );
     }
+    drop(server);
+    // Both provisioned identities must survive a restart with different profile and fallback values.
+    let config = RuntimeConfig::from_lookup(|key| {
+        if key.ends_with("_V3_ROUTING") {
+            Some("1".into())
+        } else if key.ends_with("_USER_AGENT") {
+            Some("Restart/1".into())
+        } else {
+            None
+        }
+    })
+    .unwrap();
+    let server = Server::start(binary.clone(), &directory, config);
+    let v1: Value = client.get(&server.url).send().unwrap().json().unwrap();
+    assert_eq!(v1["User-Agent"], "Restart/1");
+    assert!(
+        v1["X-Mme-Device-Id"] == first["X-Mme-Device-Id"],
+        "device ID changed"
+    );
+    assert!(
+        v1["X-Apple-I-MD-M"] == first["X-Apple-I-MD-M"],
+        "machine ID changed"
+    );
+    let v3: Value = client
+        .post(format!("{}/v3/get_headers", server.url))
+        .json(&request)
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(v3["X-Apple-I-MD-RINFO"], expected_routing.to_string());
     drop(server);
     assert!(store::Store::open(&directory, binary.name()).is_ok());
     println!(

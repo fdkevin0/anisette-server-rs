@@ -146,13 +146,14 @@ fn v1_headers_match_wire_contract() {
         locale: "en_US",
         client_info: "backend-profile",
         user_agent: "backend-agent",
+        client_app_name: "Setup",
     })
     .unwrap();
     let expected = json!({
         "X-Apple-I-MD":"YQ==", "X-Apple-I-MD-M":"Yg==", "X-Apple-I-MD-RINFO":"123",
         "X-Apple-I-MD-LU":"synthetic-user", "X-Apple-I-SRL-NO":"0", "X-Mme-Device-Id":"synthetic-device",
         "X-Apple-I-Client-Time":"2026-10-30T00:00:00Z", "X-Apple-I-TimeZone":"UTC", "X-Apple-Locale":"en_US",
-        "X-MMe-Client-Info":"backend-profile", "User-Agent":"backend-agent"
+        "X-MMe-Client-Info":"backend-profile", "User-Agent":"backend-agent", "X-Apple-Client-App-Name":"Setup"
     });
     assert_eq!(value, expected);
     assert!(value.get("result").is_none());
