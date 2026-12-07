@@ -19,6 +19,7 @@ use tokio::sync::oneshot;
 /// standard V3 clients omit when forwarding only `ptm` and `tk`.
 const ANDROID_V3_ROUTING: u64 = 17_106_176;
 const WINDOWS_V3_ROUTING: u64 = 84_215_040;
+const MACOS_V3_ROUTING: u64 = 50_660_608;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum Backend {
@@ -52,7 +53,7 @@ impl Backend {
         match self {
             Self::Android => Some(ANDROID_V3_ROUTING),
             Self::Windows => Some(WINDOWS_V3_ROUTING),
-            Self::Macos => None,
+            Self::Macos => Some(MACOS_V3_ROUTING),
         }
     }
 
@@ -570,7 +571,7 @@ mod tests {
         assert_eq!(resolve_routing(None, 42, Backend::Windows), Ok(42));
         assert_eq!(resolve_routing(None, 0, Backend::Android), Ok(17_106_176));
         assert_eq!(resolve_routing(None, 0, Backend::Windows), Ok(84_215_040));
-        assert!(resolve_routing(None, 0, Backend::Macos).is_err());
+        assert_eq!(resolve_routing(None, 0, Backend::Macos), Ok(50_660_608));
     }
 
     #[test]
