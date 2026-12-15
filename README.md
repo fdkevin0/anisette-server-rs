@@ -4,15 +4,15 @@ Anisette V1/V3 server implemented in Rust. It executes pinned Apple ADI binaries
 
 ## Quick start (GHCR container)
 
-Published multi-architecture images (`linux/amd64` and `linux/arm64`) are available on GitHub Container Registry and bundle all three backends:
+The `linux/amd64` and `linux/arm64` images bundle all three backends. For a new deployment, select macOS or Windows explicitly. Android remains the default, but Apple has [rejected new Android device registrations](docs/compatibility.md#android-provisioning).
 
 ```sh
 docker run --rm -p 127.0.0.1:6969:6969 \
-  --mount type=volume,src=anisette-android-data,dst=/data \
-  ghcr.io/fdkevin0/anisette-server-rs:latest --backend android
+  --mount type=volume,src=anisette-macos-data,dst=/data \
+  ghcr.io/fdkevin0/anisette-server-rs:latest --backend macos
 ```
 
-First startup provisions a device identity with Apple (`https://gsa.apple.com`) and persists it in `/data`. Keep the named volume across restarts to reuse the provisioned identity.
+The first V1 request (`GET /`) provisions a device identity with Apple and saves it in `/data`. Keep the named volume across restarts. V3 clients manage their own identities.
 
 Verify the running server:
 
@@ -26,24 +26,15 @@ curl -s http://127.0.0.1:6969/v3/client_info
 `--backend <android|macos|windows>` sets the container's default backend (`android` by default). You can also override the backend per HTTP/WebSocket request using the `?backend=android|macos|windows` query parameter on a single running container:
 
 ```sh
-# Use the container's default backend (android)
+# Use the selected default (macos in the example above)
 curl -s http://127.0.0.1:6969/
 
-# Request macOS or Windows headers on the fly via query parameter
-curl -s "http://127.0.0.1:6969/?backend=macos"
+# Select Windows for one request
+curl -s "http://127.0.0.1:6969/?backend=windows"
 curl -s "http://127.0.0.1:6969/v3/client_info?backend=windows"
 ```
 
-Or start a container with a different default `--backend`:
-
-```sh
-# macOS adid as default backend
-docker run --rm -p 127.0.0.1:6969:6969 \
-  --mount type=volume,src=anisette-macos-data,dst=/data \
-  ghcr.io/fdkevin0/anisette-server-rs:latest --backend macos
-```
-
-All three backends support V1 and accept standard V3 finish messages. The macOS V3 routing fallback is experimental. For clients that append paths to a queryless base URL, choose the default with `--backend`. See [Compatibility](docs/compatibility.md) and the [runtime settings and Compose example](docs/operations.md#runtime-profile-and-header-reference).
+Use a separate volume for each default backend. The macOS V3 routing fallback is experimental. For clients that append paths to a queryless base URL, choose the default with `--backend`. See [Compatibility](docs/compatibility.md) and the [runtime settings and Compose example](docs/operations.md#runtime-profile-and-header-reference).
 
 ## API endpoints
 

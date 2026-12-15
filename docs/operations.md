@@ -19,14 +19,15 @@ Use `--backend android`, `--backend macos`, or `--backend windows` to set the de
 
 Rust 1.100.0 is pinned via `rust-toolchain.toml`. Install CMake, Ninja (`ninja-build`), a C/C++ compiler, and `libclang`, then [prepare the Apple binaries](../assets/README.md).
 
-Ensure the parent directory of `--state-dir` exists before starting the server (for `--state-dir ./data`, `.` already exists):
+Create the parent directory of `--state-dir` before starting the server.
 
 ```sh
-cargo run --release -p anisette-server -- --backend android \
-  --binary ./assets/local/android-4.9.6 --state-dir ./data
+mkdir -p -m 700 ./data
+cargo run --release -p anisette-server -- --backend macos \
+  --binary ./assets/local/CoreADI-26.x86_64 --state-dir ./data/macos
 ```
 
-For macOS ADI, pass `--backend macos --binary ./assets/local/CoreADI-26.x86_64`; for Windows ADI, pass `--backend windows --binary ./assets/local/CoreADI.dll`. Private state storage requires a Unix host (`0700` directory and `0600` file permissions).
+For Windows ADI, pass `--backend windows --binary ./assets/local/CoreADI.dll`. For [Android ADI](compatibility.md#android-provisioning), pass `--backend android --binary ./assets/local/android-4.9.6`. Use a separate state directory for each default backend. Private state storage requires a Unix host (`0700` directory and `0600` file permissions).
 
 ## Configuration
 
@@ -86,7 +87,11 @@ volumes:
 
 ## Device state and restart
 
-On startup (and on V1 requests if not yet provisioned), the server provisions an identity with Apple and atomically writes `identity.json` before serving V1 headers. Subsequent restarts restore the saved identity without contacting Apple; generating OTPs for a provisioned device requires no network access. Corrupted or mismatched state files fail startup rather than silently resetting the device identity.
+Startup locks the default backend's state directory and restores any saved identity without contacting Apple. Corrupted or mismatched default state still fails startup.
+
+For a new identity, the first V1 request (`GET /`) contacts Apple and atomically saves `identity.json` before returning headers. V3 requests never provision the server's V1 identity. Use `GET /v3/client_info` for a liveness check that leaves V1 state untouched.
+
+If Apple rejects provisioning, that backend's V1 worker stops and `GET /` returns HTTP 503. Check the server log for the upstream HTTP status and numeric error code when available. Other backends and V3 remain available. Restart the server to retry after resolving the failure.
 
 Changing the profile preserves device IDs and ADI state. Omit `ANISETTE_SERIAL_NUMBER` to retain the saved serial. V1 persists an explicit replacement on its next save, even if you later remove the variable. Set it to `"0"` only to reset the serial.
 

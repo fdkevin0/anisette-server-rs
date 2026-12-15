@@ -5,7 +5,7 @@ use crate::protocol::{
 use base64::{Engine, engine::general_purpose::STANDARD};
 use plist::{Dictionary, Value};
 use reqwest::{
-    Certificate,
+    Certificate, StatusCode,
     blocking::{Client, RequestBuilder},
     header::{HeaderMap, HeaderName, HeaderValue},
     redirect,
@@ -44,12 +44,25 @@ fn response(request: RequestBuilder, stage: &str) -> Result<Value> {
         };
         format!("Apple {stage} {kind}: {}", error.without_url())
     })?;
-    if !response.status().is_success() {
-        return Err(format!("Apple {stage} returned HTTP {}", response.status()).into());
+    read_response(response.status(), response, stage)
+}
+fn read_response(status: StatusCode, body: impl Read, stage: &str) -> Result<Value> {
+    let plist = read_plist(body, stage);
+    if status.is_success() {
+        return plist;
     }
+    let mut message = format!("Apple {stage} returned HTTP {status}");
+    // Apple's error text may contain private data. Only report the numeric code.
+    if let Ok(value) = plist
+        && let Ok((_, code)) = provisioning_response(&value)
+    {
+        message.push_str(&format!(" (ec={code})"));
+    }
+    Err(message.into())
+}
+fn read_plist(body: impl Read, stage: &str) -> Result<Value> {
     let mut bytes = Vec::new();
-    response
-        .take(MAX_RESPONSE as u64 + 1)
+    body.take(MAX_RESPONSE as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(|error| format!("Apple {stage} response read failed: {error}"))?;
     if bytes.len() > MAX_RESPONSE {
@@ -57,6 +70,14 @@ fn response(request: RequestBuilder, stage: &str) -> Result<Value> {
     }
     Value::from_reader(Cursor::new(bytes))
         .map_err(|error| format!("Apple {stage} invalid plist: {error}").into())
+}
+fn provisioning_response(value: &Value) -> Result<(&Value, i64)> {
+    let response = field(value, "Response")?;
+    let status = field(response, "Status")?;
+    let code = field(status, "ec")?
+        .as_signed_integer()
+        .ok_or("invalid provisioning status")?;
+    Ok((response, code))
 }
 fn endpoint(value: &Value, key: &str) -> Result<url::Url> {
     let url = url::Url::parse(string(value, key)?)?;
@@ -84,10 +105,9 @@ fn post(client: &Client, url: url::Url, request: Dictionary, stage: &str) -> Res
             .body(bytes),
         stage,
     )?;
-    let response = field(&value, "Response")?;
-    let status = field(response, "Status")?;
-    if field(status, "ec")?.as_signed_integer() != Some(0) {
-        return Err(format!("Apple {stage} device provisioning rejected").into());
+    let (response, code) = provisioning_response(&value)?;
+    if code != 0 {
+        return Err(format!("Apple {stage} device provisioning rejected (ec={code})").into());
     }
     Ok(response.clone())
 }
@@ -258,7 +278,29 @@ impl Exchange {
 
 #[cfg(test)]
 mod tests {
-    use super::{ClientInfo, Dictionary, ProvisioningHeaders, Value, endpoint};
+    use super::{
+        ClientInfo, Dictionary, ProvisioningHeaders, StatusCode, Value, endpoint, read_response,
+    };
+
+    #[test]
+    fn rejected_provisioning_reports_only_http_status_and_numeric_code() {
+        let body = br#"<plist version="1.0"><dict><key>Response</key><dict><key>Status</key><dict>
+            <key>ec</key><integer>-29003</integer><key>em</key><string>private</string>
+        </dict></dict></dict></plist>"#;
+        let rejection = |body: &[u8]| {
+            read_response(StatusCode::UNAUTHORIZED, body, "finish provisioning")
+                .unwrap_err()
+                .to_string()
+        };
+        assert_eq!(
+            rejection(body),
+            "Apple finish provisioning returned HTTP 401 Unauthorized (ec=-29003)"
+        );
+        assert_eq!(
+            rejection(b"<html>private</html>"),
+            "Apple finish provisioning returned HTTP 401 Unauthorized"
+        );
+    }
 
     #[test]
     fn apple_exchange_uses_selected_headers_and_derives_device_fields() {

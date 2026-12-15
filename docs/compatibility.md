@@ -4,11 +4,17 @@
 
 | Backend | Pinned guest binary | V1 (`GET /`) | V3 provisioning (`WS /v3/provisioning_session`) | `adi_pb` format |
 | --- | --- | --- | --- | --- |
-| `android` | Apple Music 4.9.6.1447 (`arm64-v8a` ELF) | Supported (saves Apple routing) | Standard V3 supported (compiled fallback `17106176`) | Raw `adi.pb` bytes |
+| `android` | Apple Music 4.9.6.1447 (`arm64-v8a` ELF) | [Fresh provisioning blocked](#android-provisioning) | Accepts standard V3 messages, fresh provisioning unverified (fallback `17106176`) | Raw `adi.pb` bytes |
 | `macos` | macOS 26.7.1 (`25G241`) `x86_64` `adid` | Supported (saves Apple routing) | Accepts Apple routing or the experimental fallback `50660608` | `macos-adid` JSON envelope |
 | `windows` | iTunes 12.13.12.3, `CoreADI.dll` 4.17.0.0 (`x86_64` PE) | Supported (saves Apple routing) | Standard V3 supported (compiled fallback `84215040`) | `windows-coreadi` JSON envelope |
 
 State snapshots (`adi_pb` and `identity.json`) are backend-specific and cannot be shared across backends. Loaders verify exact SHA-256 hashes from [assets/manifests](../assets/manifests/README.md) before parsing.
+
+## Android provisioning
+
+On 2026-12-15, Apple returned HTTP 401 (`ec=-29003`) at the finish step for a new Android device. [SideStore users reported the same error](https://github.com/SideStore/SideStore/issues/1745#issuecomment-7072234986). The server can still start and serve other backends. A successful `/v3/client_info` response does not verify that Apple will accept a new V3 registration.
+
+Keep existing Android state. For a new identity, select `--backend macos` or `--backend windows` with a separate volume. Clients that support `?backend=` can select another backend on the same server.
 
 ## Host support
 
