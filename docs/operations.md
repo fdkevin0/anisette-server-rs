@@ -65,8 +65,6 @@ Use decimal digits in routing variables, from `1` through `18446744073709551615`
 
 V1, `/v3/client_info` and server-side Apple provisioning use the same profile. V1 uses Apple's routing. See [V3 routing precedence](protocol.md#x-apple-i-md-rinfo-extension-in-v3-finish-messages). A profile query neither loads the selected binary nor starts a V1 worker.
 
-If you pinned the old Windows profile in `ANISETTE_ANDROID_CLIENT_INFO`, unset it and restart to use the Android default. Keep your existing state volume.
-
 ### Docker Compose
 
 Keep a separate data volume for each default backend. To update a running macOS service, use its existing volume name, change only the settings you want to pin, and run `docker compose up -d`. Restart native processes after changing the environment.
@@ -117,7 +115,7 @@ Repeat with `--backend macos` or `--backend windows`.
 
 ### Provisioning TLS settings
 
-Provisioning uses `reqwest` with `rustls`, platform roots and the [bundled Apple roots](upstream.md#platform-and-tls-references). The server looks up endpoints at `https://gsa.apple.com` and accepts only `gsa.apple.com` or `gsd.apple.com` over HTTPS on port 443. Redirects are disabled. Requests enforce a 10-second connect timeout, 20-second total timeout and 1 MiB response body limit.
+The server looks up endpoints at `gsa.apple.com` and accepts only `gsa.apple.com` and `gsd.apple.com` (Android) over HTTPS on port 443. `reqwest` uses `rustls` with system and [bundled Apple roots](upstream.md#platform-and-tls-references). Redirects are disabled. Requests have a 10-second connect timeout, 20-second total timeout and 1 MiB response limit.
 
 ## Local image builds
 
