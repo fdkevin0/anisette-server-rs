@@ -277,9 +277,12 @@ mod tests {
         assert_eq!(headers["X-Apple-Client-App-Name"], "Configured App");
         assert_eq!(
             headers["X-Mme-Device-Id"],
-            super::Identifier::from_bytes([9; 16]).uuid()
+            "09090909-0909-0909-0909-090909090909"
         );
-        assert_eq!(headers["X-Apple-I-MD-LU"], super::local_user_id([9; 16]));
+        assert_eq!(
+            headers["X-Apple-I-MD-LU"],
+            "06232B08DABB5A4FDB466598179349C845B0DC3436324794E270257B4E0FDBCE"
+        );
         assert!(headers.values().all(|value| value.is_sensitive()));
     }
     #[test]

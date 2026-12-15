@@ -61,7 +61,7 @@ V3 uses routing supplied by the client first, then non-zero native ADI routing, 
 
 ### Docker Compose
 
-This `compose.yaml` uses the named volume from the quick start and shows the default V1 locale and timezone.
+This `compose.yaml` uses the macOS volume from the example above. Keep a separate volume for each default backend because device identities are backend-specific.
 
 ```yaml
 services:
@@ -77,7 +77,7 @@ services:
       ANISETTE_TIMEZONE: "UTC"
 volumes:
   device:
-    name: anisette-android-data
+    name: anisette-macos-data
 ```
 
 Run `docker compose up -d` after editing the environment. Compose recreates the container with the new values and reuses the image and named volume.

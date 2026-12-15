@@ -72,10 +72,9 @@ All settings are optional and validated at startup. Header values accept printab
 In addition to `ptm` and `tk`, the client's final provisioning message may include `"X-Apple-I-MD-RINFO"` as a positive `u64` integer or decimal string forwarded from Apple's finish-provisioning response:
 
 1. Use the client-supplied value when present. An invalid explicit value fails the finish message.
-2. Otherwise use non-zero native routing from the completed ADI session.
+2. Otherwise read native routing from the completed ADI session. Use a non-zero value and fail on a lookup error.
 3. Otherwise use the selected backend's configured V3 fallback.
 4. Otherwise use the compiled fallback. Android uses `17106176` (`0x01050500`), macOS uses the experimental `50660608` (`0x03050500`), and Windows uses `84215040` (`0x05050500`).
-5. Return an error if no valid routing is available.
 
 Environment routing values must contain decimal digits in the range `1` through `18446744073709551615`. A successful finish stores the resolved routing in the exported ADI state. `/v3/get_headers` prefers non-zero native routing restored from that state. Changing the fallback may therefore require a new provisioning session to observe the new value.
 

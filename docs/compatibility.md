@@ -5,7 +5,7 @@
 | Backend | Pinned guest binary | V1 (`GET /`) | V3 provisioning (`WS /v3/provisioning_session`) | `adi_pb` format |
 | --- | --- | --- | --- | --- |
 | `android` | Apple Music 4.9.6.1447 (`arm64-v8a` ELF) | Supported (saves Apple routing) | Standard V3 supported (compiled fallback `17106176`) | Raw `adi.pb` bytes |
-| `macos` | macOS 26.7.1 (`25G241`) `x86_64` `adid` | Supported (saves Apple routing) | Accepts Apple routing or an experimental (compiled fallback `50660608`) | `macos-adid` JSON envelope |
+| `macos` | macOS 26.7.1 (`25G241`) `x86_64` `adid` | Supported (saves Apple routing) | Accepts Apple routing or the experimental fallback `50660608` | `macos-adid` JSON envelope |
 | `windows` | iTunes 12.13.12.3, `CoreADI.dll` 4.17.0.0 (`x86_64` PE) | Supported (saves Apple routing) | Standard V3 supported (compiled fallback `84215040`) | `windows-coreadi` JSON envelope |
 
 State snapshots (`adi_pb` and `identity.json`) are backend-specific and cannot be shared across backends. Loaders verify exact SHA-256 hashes from [assets/manifests](../assets/manifests/README.md) before parsing.
@@ -19,7 +19,7 @@ All three backends execute inside isolated in-memory Unicorn VMs with virtual fi
 
 ## V3 routing and HTTP profiles
 
-Standard V3 clients send `ptm` and `tk` at finish. Extended clients can also forward Apple's `X-Apple-I-MD-RINFO`. The forwarded value takes precedence over non-zero native ADI routing. When both are absent, the server uses the configured backend fallback, then its compiled fallback. If all sources are absent, provisioning fails. A V3 identity can retain routing in its saved `adi_pb`. Start a new provisioning session to exercise a changed fallback when the existing identity already has routing.
+Standard V3 clients send `ptm` and `tk` at finish. Extended clients can also forward Apple's `X-Apple-I-MD-RINFO`. The forwarded value takes precedence over non-zero native ADI routing. When both are absent, the server uses the selected backend's configured or compiled fallback. A native lookup error fails provisioning. A V3 identity retains routing in its saved `adi_pb`. Start a new provisioning session to exercise a changed fallback.
 
 AltServer, SideStore and other `omnisette` clients append paths to a queryless base URL. Choose their backend with `--backend` or a reverse proxy. Clients that construct each request can use `?backend=` consistently across V3 routes. V1 performs its own HTTPS exchange with Apple and persists Apple's routing.
 

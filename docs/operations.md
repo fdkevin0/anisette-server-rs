@@ -63,7 +63,7 @@ Each variable is optional. The server reads these values once, before opening ba
 
 Use decimal digits in routing variables, from `1` through `18446744073709551615`. The hex equivalents in the table identify the constants. Empty values, signs, whitespace, hex literals and overflow fail startup. Omit a routing variable entirely to select its compiled fallback.
 
-The request's selected backend supplies the profile for `/v3/client_info`, V1 headers and the server-side Apple exchange. V1 uses routing returned by Apple. V3 uses client-supplied routing, non-zero native ADI routing, the configured backend fallback, then the compiled fallback, in that order. Missing routing after those steps is an error. A provisioned V3 identity can retain its routing in `adi_pb`, so testing a fallback change may require a new provisioning session.
+The selected backend supplies the profile for `/v3/client_info`, V1 headers and the server-side Apple exchange. V1 uses routing returned by Apple. V3 prefers client-supplied routing, then non-zero native routing. If ADI reports zero, the server uses the configured or compiled fallback. Existing V3 identities keep their saved routing in `adi_pb`. Start a new provisioning session to test a changed fallback.
 
 ### Docker Compose example
 

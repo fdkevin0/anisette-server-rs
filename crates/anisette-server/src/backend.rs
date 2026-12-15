@@ -18,13 +18,6 @@ use std::{
 };
 use tokio::sync::oneshot;
 
-/// Verified static V3 routing fallbacks (`17106176` / `0x0105_0500` and `84215040` / `0x0505_0500`).
-/// Apple's live `midFinishProvisioning` varies across shards (e.g. `50660608`, `84215040`), which
-/// standard V3 clients omit when forwarding only `ptm` and `tk`.
-const ANDROID_V3_ROUTING: u64 = 17_106_176;
-const WINDOWS_V3_ROUTING: u64 = 84_215_040;
-const MACOS_V3_ROUTING: u64 = 50_660_608;
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum Backend {
     Android,
@@ -49,14 +42,14 @@ impl Backend {
         }
     }
 
-    /// Last resort when neither the client, ADI nor configuration supplies routing.
-    /// The macOS value is experimental but validated.
-    pub const fn compiled_v3_fallback(self) -> Option<NonZeroU64> {
+    /// Standard V3 clients omit Apple's routing. The observed macOS value can vary by session.
+    pub const fn compiled_v3_fallback(self) -> NonZeroU64 {
         NonZeroU64::new(match self {
-            Self::Android => ANDROID_V3_ROUTING,
-            Self::Windows => WINDOWS_V3_ROUTING,
-            Self::Macos => MACOS_V3_ROUTING,
+            Self::Android => 17_106_176,
+            Self::Windows => 84_215_040,
+            Self::Macos => 50_660_608,
         })
+        .expect("compiled V3 routing must be nonzero")
     }
 
     pub fn default_binary_path(self) -> &'static Path {
@@ -402,7 +395,7 @@ pub fn headers(
     assets: &Assets,
     identifier: Identifier,
     bytes: &[u8],
-    fallback: Option<NonZeroU64>,
+    fallback: NonZeroU64,
 ) -> Reply {
     let mut runtime = Device::restore(assets, identifier.bytes(), bytes)
         .map_err(|_| "state restoration or OTP generation failed")?;
@@ -421,17 +414,15 @@ pub fn headers(
 fn resolve_routing(
     client_routing: Option<u64>,
     native_routing: impl FnOnce() -> provisioning::Result<u64>,
-    fallback: Option<NonZeroU64>,
+    fallback: NonZeroU64,
 ) -> Result<u64, &'static str> {
     if let Some(client) = client_routing {
         return NonZeroU64::new(client)
             .map(NonZeroU64::get)
             .ok_or("invalid client routing");
     }
-    NonZeroU64::new(native_routing().map_err(|_| "native routing lookup failed")?)
-        .or(fallback)
-        .map(NonZeroU64::get)
-        .ok_or("no routing available; forward Apple's X-Apple-I-MD-RINFO")
+    let native = native_routing().map_err(|_| "native routing lookup failed")?;
+    Ok(NonZeroU64::new(native).unwrap_or(fallback).get())
 }
 
 #[derive(Debug)]
@@ -439,13 +430,13 @@ pub struct Context {
     runtime: Device,
     identifier: [u8; 16],
     pending: Option<u32>,
-    fallback: Option<NonZeroU64>,
+    fallback: NonZeroU64,
 }
 impl Context {
     pub fn new(
         assets: &Assets,
         identifier: Identifier,
-        fallback: Option<NonZeroU64>,
+        fallback: NonZeroU64,
     ) -> provisioning::Result<Self> {
         Ok(Self {
             runtime: Device::new(assets, identifier.bytes())?,
@@ -649,16 +640,18 @@ mod tests {
     #[cfg(unix)]
     use super::Store;
     use super::{
-        Assets, Backend, Context, Device, HeaderIdentity, Identifier, Path, ProvisioningContext,
-        Registry, RuntimeConfig, provisioning, resolve_routing, v1_state_dir,
+        Assets, Backend, Device, HeaderIdentity, Identifier, Path, Registry, RuntimeConfig,
+        provisioning, resolve_routing, v1_state_dir,
     };
 
     #[test]
     fn finish_routing_prefers_client_then_native_then_backend_fallback() {
-        let config = RuntimeConfig::from_lookup(|name| {
-            (name == "ANISETTE_MACOS_V3_ROUTING").then(|| "17".into())
-        })
-        .unwrap();
+        let defaults = RuntimeConfig::from_pairs([]).unwrap();
+        assert_eq!(
+            resolve_routing(None, || Ok(0), defaults.backend(Backend::Macos).v3_fallback),
+            Ok(50_660_608)
+        );
+        let config = RuntimeConfig::from_pairs([("ANISETTE_MACOS_V3_ROUTING", "17")]).unwrap();
         let fallback = config.backend(Backend::Macos).v3_fallback;
         assert_eq!(
             resolve_routing(Some(99), || panic!("client supplied routing"), fallback),
@@ -668,25 +661,23 @@ mod tests {
         assert_eq!(resolve_routing(None, || Ok(42), fallback), Ok(42));
         assert_eq!(resolve_routing(None, || Ok(0), fallback), Ok(17));
         assert!(resolve_routing(None, || Err("ADI failed".into()), fallback).is_err());
-        assert_eq!(
-            resolve_routing(None, || Ok(0), None),
-            Err("no routing available; forward Apple's X-Apple-I-MD-RINFO")
-        );
     }
 
     #[tokio::test]
     async fn queried_profiles_match_v1_and_provisioning_without_starting_v1() {
         let root = tempfile::tempdir().unwrap();
-        let config = RuntimeConfig::from_lookup(|key| match key {
-            "ANISETTE_SERIAL_NUMBER" => Some("serial".into()),
-            "ANISETTE_TIMEZONE" => Some("Etc/GMT+2".into()),
-            "ANISETTE_LOCALE" => Some("fr_FR".into()),
-            "ANISETTE_CLIENT_APP_NAME" => Some("Example".into()),
-            key if key.ends_with("_CLIENT_INFO") || key.ends_with("_USER_AGENT") => {
-                Some(key.into())
-            }
-            _ => None,
-        })
+        let config = RuntimeConfig::from_pairs([
+            ("ANISETTE_SERIAL_NUMBER", "serial"),
+            ("ANISETTE_TIMEZONE", "Etc/GMT+2"),
+            ("ANISETTE_LOCALE", "fr_FR"),
+            ("ANISETTE_CLIENT_APP_NAME", "Example"),
+            ("ANISETTE_WINDOWS_CLIENT_INFO", "<PC>"),
+            ("ANISETTE_WINDOWS_USER_AGENT", "Windows/1"),
+            ("ANISETTE_MACOS_CLIENT_INFO", "<Mac>"),
+            ("ANISETTE_MACOS_USER_AGENT", "Mac/2"),
+            ("ANISETTE_ANDROID_CLIENT_INFO", "<Phone>"),
+            ("ANISETTE_ANDROID_USER_AGENT", "Android/3"),
+        ])
         .unwrap();
         let registry = std::sync::Arc::new(Registry::new(Backend::Windows, root.path(), config));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -695,12 +686,7 @@ mod tests {
         let app = crate::http::App::new(registry.clone(), stopping);
         let server = tokio::spawn(crate::http::serve(listener, app, stop.clone()));
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
-        for (backend, query, prefix) in [
-            (Backend::Windows, "", "ANISETTE_WINDOWS"),
-            (Backend::Macos, "?backend=macos", "ANISETTE_MACOS"),
-            (Backend::Android, "?backend=android", "ANISETTE_ANDROID"),
-            (Backend::Windows, "?backend=windows", "ANISETTE_WINDOWS"),
-        ] {
+        let check = async |backend, query: &str, info: &str, agent: &str| {
             let url = format!("http://{addr}/v3/client_info{query}");
             let get = client
                 .get(&url)
@@ -727,8 +713,8 @@ mod tests {
             let v1 = identity
                 .v1_response(&registry.config, b"mid", b"otp", 42)
                 .unwrap();
-            assert_eq!(v3["client_info"], format!("{prefix}_CLIENT_INFO"));
-            assert_eq!(v3["user_agent"], format!("{prefix}_USER_AGENT"));
+            assert_eq!(v3["client_info"], info);
+            assert_eq!(v3["user_agent"], agent);
             assert_eq!(v3["client_info"], apple.profile.client_info);
             assert_eq!(v3["user_agent"], apple.profile.user_agent);
             assert_eq!(v3["client_info"], v1["X-MMe-Client-Info"]);
@@ -739,7 +725,11 @@ mod tests {
             assert_eq!(v1["X-Apple-Client-App-Name"], "Example");
             assert!(registry.existing_v1_sender(backend).is_none());
             assert!(registry.assets[backend.index()].lock().unwrap().is_none());
-        }
+        };
+        check(Backend::Windows, "", "<PC>", "Windows/1").await;
+        check(Backend::Macos, "?backend=macos", "<Mac>", "Mac/2").await;
+        check(Backend::Android, "?backend=android", "<Phone>", "Android/3").await;
+        check(Backend::Windows, "?backend=windows", "<PC>", "Windows/1").await;
         assert!(root.path().read_dir().unwrap().next().is_none());
         stop.send(true).unwrap();
         server.await.unwrap().unwrap();
@@ -762,19 +752,7 @@ mod tests {
             .unwrap()
             .save(id, b"opaque saved ADI", &original)
             .unwrap();
-        for (serial_override, expected) in [
-            (None, "legacy serial"),
-            (Some("new serial"), "new serial"),
-            (None, "new serial"),
-            (Some("0"), "0"),
-        ] {
-            let config = RuntimeConfig::from_lookup(|key| match key {
-                "ANISETTE_MACOS_CLIENT_INFO" => Some("<Configured>".into()),
-                "ANISETTE_MACOS_USER_AGENT" => Some("Configured/1".into()),
-                "ANISETTE_SERIAL_NUMBER" => serial_override.map(Into::into),
-                _ => None,
-            })
-            .unwrap();
+        let restore = |config: RuntimeConfig, expected: &str| {
             let store = Store::open(&dir, "macos").unwrap();
             let (id, adi, saved) = store.load().unwrap().unwrap();
             let headers = HeaderIdentity::with_profile(id, Some(saved), Backend::Macos, &config);
@@ -785,7 +763,22 @@ mod tests {
                 expected
             );
             store.save(id, &adi, &headers).unwrap();
-        }
+        };
+        restore(RuntimeConfig::from_pairs([]).unwrap(), "legacy serial");
+        restore(
+            RuntimeConfig::from_pairs([("ANISETTE_SERIAL_NUMBER", "new serial")]).unwrap(),
+            "new serial",
+        );
+        restore(RuntimeConfig::from_pairs([]).unwrap(), "new serial");
+        restore(
+            RuntimeConfig::from_pairs([
+                ("ANISETTE_MACOS_CLIENT_INFO", "<Configured>"),
+                ("ANISETTE_MACOS_USER_AGENT", "Configured/1"),
+                ("ANISETTE_SERIAL_NUMBER", "0"),
+            ])
+            .unwrap(),
+            "0",
+        );
         let (restored, adi, headers) = Store::open(&dir, "macos").unwrap().load().unwrap().unwrap();
         assert_eq!(restored, [1; 16]);
         assert_eq!(adi, b"opaque saved ADI");
@@ -822,27 +815,21 @@ mod tests {
     }
     #[test]
     #[ignore = "requires ANISETTE_MACOS_BINARY, Apple network and permitted Unicorn JIT"]
-    fn live_missing_routing_checks_completed_native_state() {
+    fn live_macos_native_finish_leaves_routing_unset() {
         let mac = std::env::var_os("ANISETTE_MACOS_BINARY").unwrap();
-        // Exercise the no-fallback error path explicitly, even on builds with a macOS fallback.
         let assets = Assets::Macos(adi_macos::Binary::open(Path::new(&mac)).unwrap());
         let mut id = [0; 16];
         getrandom::fill(&mut id).unwrap();
-        let mut context = Context::new(&assets, Identifier::from_bytes(id), None).unwrap();
+        let mut device = Device::new(&assets, id).unwrap();
         let (exchange, spim) =
             provisioning::Exchange::start(id, assets.backend().compiled_profile()).unwrap();
-        let cpim = context.start(&spim).unwrap();
+        let (cpim, handle) = device.start(&spim).unwrap();
         let finish = exchange.finish(&cpim).unwrap();
-        assert_eq!(
-            context.finish(&finish.ptm, &finish.tk, None).unwrap_err(),
-            "no routing available; forward Apple's X-Apple-I-MD-RINFO"
-        );
-        assert!(context.pending.is_none());
-        assert!(context.runtime.is_machine_provisioned().unwrap());
-        assert_eq!(context.runtime.routing().unwrap(), 0);
-        context.cancel();
-        context.runtime.set_routing(finish.routing).unwrap();
-        assert!(!context.runtime.request_otp().unwrap().1.is_empty());
+        device.finish(handle, &finish.ptm, &finish.tk).unwrap();
+        assert!(device.is_machine_provisioned().unwrap());
+        assert_eq!(device.routing().unwrap(), 0);
+        device.set_routing(finish.routing).unwrap();
+        assert!(!device.request_otp().unwrap().1.is_empty());
     }
     #[test]
     #[ignore = "requires all three ANISETTE binary paths, Apple network and permitted Unicorn JIT"]
@@ -852,12 +839,7 @@ mod tests {
                 .map(std::path::PathBuf::from)
                 .unwrap()
         };
-        let assets = [
-            Assets::Android(adi_android::Libraries::open(&path("ANISETTE_ANDROID_LIBS")).unwrap()),
-            Assets::Macos(adi_macos::Binary::open(&path("ANISETTE_MACOS_BINARY")).unwrap()),
-            Assets::Windows(adi_windows::Binary::open(&path("ANISETTE_WINDOWS_BINARY")).unwrap()),
-        ];
-        for assets in assets {
+        let check_cancel = |assets: Assets| {
             let mut id = [0; 16];
             getrandom::fill(&mut id).unwrap();
             let mut device = Device::new(&assets, id).unwrap();
@@ -870,6 +852,17 @@ mod tests {
             let (_, handle) = device.start(&spim).unwrap();
             device.cancel(handle).unwrap();
             assert!(!device.is_machine_provisioned().unwrap());
-        }
+        };
+        check_cancel(
+            Backend::Android
+                .load(&path("ANISETTE_ANDROID_LIBS"))
+                .unwrap(),
+        );
+        check_cancel(Backend::Macos.load(&path("ANISETTE_MACOS_BINARY")).unwrap());
+        check_cancel(
+            Backend::Windows
+                .load(&path("ANISETTE_WINDOWS_BINARY"))
+                .unwrap(),
+        );
     }
 }
