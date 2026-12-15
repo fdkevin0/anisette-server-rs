@@ -20,7 +20,6 @@ struct Server {
     client: Client,
     stop: watch::Sender<bool>,
     task: Option<thread::JoinHandle<()>>,
-    registry: Arc<backend::Registry>,
 }
 impl Server {
     fn start(binary: Arc<backend::Assets>, path: &std::path::Path, config: RuntimeConfig) -> Self {
@@ -28,20 +27,10 @@ impl Server {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let addr = listener.local_addr().unwrap();
-        let (stop, stopping) = watch::channel(false);
-        let app = http::App::new(registry.clone(), stopping);
-        let server_stop = stop.clone();
+        let (stop, mut stopping) = watch::channel(false);
         let task = thread::spawn(move || {
-            let runtime = tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(2)
-                .max_blocking_threads(8)
-                .enable_all()
-                .build()
-                .unwrap();
-            runtime.block_on(async {
-                let listener = tokio::net::TcpListener::from_std(listener).unwrap();
-                http::serve(listener, app, server_stop).await.unwrap();
-            });
+            let listener = async { tokio::net::TcpListener::from_std(listener) };
+            http::serve(registry, listener, stopping.changed()).unwrap();
         });
         Self {
             addr,
@@ -52,7 +41,6 @@ impl Server {
                 .unwrap(),
             stop,
             task: Some(task),
-            registry,
         }
     }
 
@@ -91,8 +79,7 @@ impl Server {
 impl Drop for Server {
     fn drop(&mut self) {
         let _ = self.stop.send(true);
-        let _ = self.task.take().map(thread::JoinHandle::join);
-        let _ = self.registry.shutdown();
+        self.task.take().unwrap().join().unwrap();
     }
 }
 fn socket(server: &Server) -> tungstenite::WebSocket<TcpStream> {
@@ -286,8 +273,20 @@ fn run_live(binary: &Arc<backend::Assets>, expected_routing: &str) {
         "machine ID changed"
     );
     server.headers(&request, expected_routing);
+    // A failed commit must withhold the OTP and retire the worker even after storage returns.
+    let moved = root.path().join("moved");
+    let get = || server.client.get(server.url("/")).send().unwrap();
+    std::fs::rename(&directory, &moved).unwrap();
+    let failed = get();
+    assert_eq!(failed.status(), 503);
+    assert!(
+        failed.json::<Value>().unwrap()
+            == json!({"result": "GetHeadersError", "message": "V1 worker unavailable"})
+    );
+    std::fs::rename(moved, &directory).unwrap();
+    assert_eq!(get().status(), 503);
     drop(server);
-    let store = store::Store::open(&directory, binary.name()).unwrap();
+    let store = store::Store::open(&directory, binary.backend().name()).unwrap();
     let (_, _, saved) = store.load().unwrap().unwrap();
     assert_eq!(saved.serial, "new serial");
 }

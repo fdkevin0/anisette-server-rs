@@ -52,58 +52,33 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(args: Args) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+fn run(args: Args) -> anisette::provisioning::Result<()> {
     let config = config::RuntimeConfig::from_env()?;
     let path = args.binary_path();
     let assets = Arc::new(args.backend.load(path)?);
     if args.check {
-        println!("{} backend binaries verified", assets.name());
+        println!("{} backend binaries verified", args.backend.name());
         return Ok(());
     }
     let registry = backend::Registry::start(assets, &args.state_dir, config)?;
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .max_blocking_threads(8)
-        .enable_all()
-        .build()?;
-    let result = runtime.block_on(async {
-        let listener = tokio::net::TcpListener::bind(args.listen).await?;
-        let (stop, stopping) = tokio::sync::watch::channel(false);
-        let app = http::App::new(registry.clone(), stopping);
-        eprintln!(
-            "Listening on {}; default backend={}; override per request with ?backend=android|macos|windows",
-            listener.local_addr()?,
-            registry.default_backend().name()
-        );
-        let server = http::serve(listener, app, stop.clone());
-        tokio::pin!(server);
-        tokio::select! {
-            result = &mut server => result,
-            _ = shutdown_signal() => {
-                let _ = stop.send(true);
-                server.await
-            }
-        }
-    });
-    registry.shutdown()?;
-    result?;
-    Ok(())
+    http::serve(
+        registry,
+        tokio::net::TcpListener::bind(args.listen),
+        shutdown_signal(),
+    )
 }
 
 async fn shutdown_signal() {
     #[cfg(unix)]
+    if let Ok(mut terminate) =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
     {
-        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-            Ok(mut terminate) => tokio::select! {
-                _ = tokio::signal::ctrl_c() => {},
-                _ = terminate.recv() => {},
-            },
-            Err(_) => {
-                let _ = tokio::signal::ctrl_c().await;
-            }
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {},
+            _ = terminate.recv() => {},
         }
+        return;
     }
-    #[cfg(not(unix))]
     let _ = tokio::signal::ctrl_c().await;
 }
 

@@ -1,11 +1,14 @@
-use crate::backend::{self, Backend, Context, Registry};
+use crate::backend::{Backend, Device, Registry};
 use anisette::{
-    protocol::{HeadersRequest, MAX_MESSAGE_BYTES, ServerMessage, parse_message},
+    protocol::{
+        HeadersRequest, Identifier, InputError, MAX_MESSAGE_BYTES, ServerMessage, parse_message,
+    },
     session::Session,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
+use clap::ValueEnum;
 use futures_util::{SinkExt, StreamExt};
-use http_body_util::{BodyExt, Full, Limited};
+use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use hyper::{
     Method, Request, Response as HttpResponse, StatusCode,
     body::{Bytes, Incoming},
@@ -15,12 +18,13 @@ use hyper::{
 };
 use hyper_util::rt::{TokioIo, TokioTimer};
 use serde_json::Value;
-use std::{convert::Infallible, sync::Arc, time::Duration};
+use std::{convert::Infallible, future::ready, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::TcpListener,
-    sync::{Semaphore, mpsc, oneshot, watch},
-    task::JoinSet,
+    sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch},
+    task::{JoinHandle, JoinSet},
+    time::timeout,
 };
 use tokio_tungstenite::{
     WebSocketStream,
@@ -29,268 +33,241 @@ use tokio_tungstenite::{
         protocol::{CloseFrame, Role, WebSocketConfig, frame::coding::CloseCode},
     },
 };
+
 const CLIENT_WAIT: Duration = Duration::from_secs(3);
 const EXECUTION_WAIT: Duration = Duration::from_secs(35);
-type Command = (Vec<u8>, oneshot::Sender<Value>);
+type Command = (Bytes, oneshot::Sender<(Value, bool)>);
 type Response = HttpResponse<Full<Bytes>>;
-#[derive(Clone, Debug)]
-pub struct App {
-    pub registry: Arc<Registry>,
-    pub stopping: watch::Receiver<bool>,
+type Reply = Result<Response, StatusCode>;
+
+struct App {
+    registry: Arc<Registry>,
+    stopping: watch::Receiver<bool>,
     v1_init: Arc<Semaphore>,
     headers: Arc<Semaphore>,
     sessions: Arc<Semaphore>,
     requests: Arc<Semaphore>,
 }
-impl App {
-    pub fn new(registry: Arc<Registry>, stopping: watch::Receiver<bool>) -> Self {
-        Self {
-            registry,
-            stopping,
-            v1_init: Arc::new(Semaphore::new(2)),
-            headers: Arc::new(Semaphore::new(4)),
-            sessions: Arc::new(Semaphore::new(4)),
-            requests: Arc::new(Semaphore::new(32)),
-        }
-    }
-    pub async fn drain(&self) {
-        // Permits stay in workers until native execution and cleanup actually finish.
-        let _v1_init = self.v1_init.acquire_many(2).await;
-        let _headers = self.headers.acquire_many(4).await;
-        let _sessions = self.sessions.acquire_many(4).await;
-    }
-}
-pub async fn serve(
-    listener: TcpListener,
-    app: App,
-    _stop: watch::Sender<bool>,
-) -> std::io::Result<()> {
-    let mut stopping = app.stopping.clone();
-    let mut connections = JoinSet::new();
-    let result = loop {
-        if *stopping.borrow() {
-            break Ok(());
-        }
-        tokio::select! {
-            _ = stopping.changed() => break Ok(()),
-            Some(_) = connections.join_next(), if !connections.is_empty() => {},
-            accepted = listener.accept() => {
-                let (stream, _) = match accepted {
-                    Ok(v) => v,
-                    Err(_) => {
-                        tokio::time::sleep(Duration::from_millis(50)).await;
-                        continue;
-                    }
-                };
-                if connections.len() >= 64 {
-                    continue;
-                }
-                let app = app.clone();
-                let mut stopping = stopping.clone();
-                connections.spawn(async move {
-                    let connection = http1::Builder::new()
-                        .timer(TokioTimer::new())
-                        .header_read_timeout(Duration::from_secs(10))
-                        .max_headers(64)
-                        .serve_connection(
-                            TokioIo::new(stream),
-                            service_fn(move |request| handle(app.clone(), request)),
-                        )
-                        .with_upgrades();
-                    tokio::pin!(connection);
-                    if !*stopping.borrow() {
-                        tokio::select! {
-                            _ = &mut connection => return,
-                            _ = stopping.changed() => {}
-                        }
-                    }
-                    connection.as_mut().graceful_shutdown();
-                    // A peer that stops reading must not hold process shutdown open.
-                    let _ = tokio::time::timeout(Duration::from_secs(45), connection).await;
-                });
-            }
-        }
-    };
-    drop(listener);
-    while connections.join_next().await.is_some() {}
-    app.drain().await;
+
+pub fn serve(
+    registry: Arc<Registry>,
+    listener: impl Future<Output = std::io::Result<TcpListener>>,
+    shutdown: impl Future,
+) -> anisette::provisioning::Result<()> {
+    let result = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(8)
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let listener = listener.await?;
+            eprintln!(
+                "Listening on {}; default backend={}; override per request with ?backend=android|macos|windows",
+                listener.local_addr()?,
+                registry.default.name()
+            );
+            accept(listener, registry.clone(), shutdown).await;
+            Ok(())
+        });
+    registry.shutdown()?;
     result
 }
+
+pub(crate) async fn accept(listener: TcpListener, registry: Arc<Registry>, shutdown: impl Future) {
+    let (stop, stopping) = watch::channel(false);
+    let app = Arc::new(App {
+        registry,
+        stopping,
+        v1_init: Arc::new(Semaphore::new(2)),
+        headers: Arc::new(Semaphore::new(4)),
+        sessions: Arc::new(Semaphore::new(4)),
+        requests: Arc::new(Semaphore::new(32)),
+    });
+    let mut http = http1::Builder::new();
+    http.timer(TokioTimer::new())
+        .header_read_timeout(Duration::from_secs(10))
+        .max_headers(64);
+    let mut connections = JoinSet::new();
+    tokio::pin!(shutdown);
+    loop {
+        let accepted = tokio::select! {
+            _ = &mut shutdown => break,
+            Some(_) = connections.join_next() => continue,
+            accepted = listener.accept() => accepted,
+        };
+        let Ok((stream, _)) = accepted else {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            continue;
+        };
+        if connections.len() >= 64 {
+            continue;
+        }
+        let app = app.clone();
+        let mut stopping = app.stopping.clone();
+        let service = service_fn(move |request| handle(app.clone(), request));
+        let connection = http
+            .serve_connection(TokioIo::new(stream), service)
+            .with_upgrades();
+        connections.spawn(async move {
+            tokio::pin!(connection);
+            if !*stopping.borrow() {
+                tokio::select! {
+                    _ = &mut connection => return,
+                    _ = stopping.changed() => {}
+                }
+            }
+            connection.as_mut().graceful_shutdown();
+            // A peer that stops reading must not hold process shutdown open.
+            let _ = timeout(Duration::from_secs(45), connection).await;
+        });
+    }
+    let _ = stop.send(true);
+    drop(listener);
+    while connections.join_next().await.is_some() {}
+    // Permits stay in workers until native execution and cleanup actually finish.
+    let _v1_init = app.v1_init.acquire_many(2).await;
+    let _headers = app.headers.acquire_many(4).await;
+    let _sessions = app.sessions.acquire_many(4).await;
+}
+
 fn empty(status: StatusCode) -> Response {
-    let mut response = Response::new(Full::new(Bytes::new()));
+    let mut response = Response::default();
     *response.status_mut() = status;
     response
 }
 fn json(value: Value) -> Response {
-    let mut response = Response::new(Full::new(Bytes::from(value.to_string())));
-    response.headers_mut().insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("application/json"),
-    );
-    response
+    HttpResponse::builder()
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Full::from(value.to_string()))
+        .expect("static HTTP headers")
 }
 fn failure(message: &'static str) -> Response {
-    json(
-        serde_json::to_value(ServerMessage::GetHeadersError { message })
-            .expect("ServerMessage serializes"),
-    )
+    json(serde_json::json!(ServerMessage::GetHeadersError {
+        message
+    }))
 }
 fn metadata(response: &mut Response) {
-    response
-        .headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    response.headers_mut().insert(
+    let headers = response.headers_mut();
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(
         "implementation-version",
         HeaderValue::from_static(concat!("anisette-server-rs/", env!("CARGO_PKG_VERSION"))),
     );
 }
-async fn handle(app: App, request: Request<Incoming>) -> Result<Response, Infallible> {
-    let mut response = if *app.stopping.borrow() {
-        empty(StatusCode::SERVICE_UNAVAILABLE)
-    } else if let Ok(_permit) = app.requests.try_acquire() {
-        match tokio::time::timeout(Duration::from_secs(40), route(app.clone(), request)).await {
-            Ok(response) => response,
-            Err(_) => empty(StatusCode::REQUEST_TIMEOUT),
-        }
-    } else {
-        empty(StatusCode::SERVICE_UNAVAILABLE)
-    };
+async fn handle(app: Arc<App>, request: Request<Incoming>) -> Result<Response, Infallible> {
+    let mut response = timeout(Duration::from_secs(40), route(app, request))
+        .await
+        .unwrap_or(Err(StatusCode::REQUEST_TIMEOUT))
+        .unwrap_or_else(empty);
     metadata(&mut response);
     Ok(response)
 }
 fn select_backend(query: Option<&str>, default: Backend) -> Result<Backend, ()> {
-    let Some(query) = query.filter(|q| !q.is_empty()) else {
-        return Ok(default);
-    };
-    let mut selected = None;
-    for pair in query.split('&') {
-        let Some(("backend", value)) = pair.split_once('=') else {
-            return Err(());
-        };
-        if selected.is_some() {
-            return Err(());
+    match query {
+        None | Some("") => Ok(default),
+        Some(query) => {
+            Backend::from_str(query.strip_prefix("backend=").ok_or(())?, false).map_err(|_| ())
         }
-        selected = Some(value.parse().map_err(|_| ())?);
-    }
-    Ok(selected.unwrap_or(default))
-}
-async fn route(app: App, request: Request<Incoming>) -> Response {
-    let get_or_head = request.method() == Method::GET || request.method() == Method::HEAD;
-    let allowed = match request.uri().path() {
-        "/" | "/v3/provisioning_session" if request.method() == Method::GET => None,
-        "/v3/client_info" if get_or_head => None,
-        "/v3/get_headers" if request.method() == Method::POST => None,
-        "/" | "/v3/provisioning_session" => Some("GET"),
-        "/v3/client_info" => Some("GET, HEAD"),
-        "/v3/get_headers" => Some("POST"),
-        _ => return empty(StatusCode::NOT_FOUND),
-    };
-    if let Some(allowed) = allowed {
-        let mut response = empty(StatusCode::METHOD_NOT_ALLOWED);
-        response
-            .headers_mut()
-            .insert(header::ALLOW, HeaderValue::from_static(allowed));
-        return response;
-    }
-    let Ok(backend) = select_backend(request.uri().query(), app.registry.default_backend()) else {
-        return empty(StatusCode::BAD_REQUEST);
-    };
-    match request.uri().path() {
-        "/" => v1(&app, backend).await,
-        "/v3/client_info" => {
-            let profile = app.registry.config.backend(backend).profile();
-            json(serde_json::to_value(profile).expect("ClientInfo serializes"))
-        }
-        "/v3/get_headers" => {
-            let collected = tokio::time::timeout(
-                CLIENT_WAIT,
-                Limited::new(request.into_body(), MAX_MESSAGE_BYTES).collect(),
-            )
-            .await;
-            let bytes = match collected {
-                Ok(Ok(body)) => body.to_bytes(),
-                Ok(Err(e)) => {
-                    return empty(
-                        if e.downcast_ref::<http_body_util::LengthLimitError>()
-                            .is_some()
-                        {
-                            StatusCode::PAYLOAD_TOO_LARGE
-                        } else {
-                            StatusCode::BAD_REQUEST
-                        },
-                    );
-                }
-                Err(_) => return empty(StatusCode::REQUEST_TIMEOUT),
-            };
-            headers(app, backend, &bytes).await
-        }
-        _ => provision(app, backend, request),
     }
 }
-async fn v1(app: &App, backend: Backend) -> Response {
-    let sender = if let Some(sender) = app.registry.existing_v1_sender(backend) {
-        Some(sender)
-    } else {
-        let Ok(permit) = app.v1_init.clone().try_acquire_owned() else {
-            return empty(StatusCode::SERVICE_UNAVAILABLE);
-        };
-        let registry = app.registry.clone();
-        let task = spawn_worker(permit, move || registry.v1_sender(backend));
-        tokio::time::timeout(EXECUTION_WAIT, task)
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .and_then(Result::ok)
-    };
-    if let Some(sender) = sender {
-        let (reply, receive) = oneshot::channel();
-        if sender.try_send(reply).is_err() {
-            return empty(StatusCode::SERVICE_UNAVAILABLE);
-        }
-        if let Ok(Ok(Ok(value))) = tokio::time::timeout(EXECUTION_WAIT, receive).await {
-            return json(value);
-        }
+async fn route(app: Arc<App>, request: Request<Incoming>) -> Reply {
+    if *app.stopping.borrow() {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
-    let mut response = failure("V1 worker unavailable");
-    *response.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
+    let _permit = permit(&app.requests)?;
+    let backend = || {
+        select_backend(request.uri().query(), app.registry.default)
+            .map_err(|_| StatusCode::BAD_REQUEST)
+    };
+    let allow = match (request.uri().path(), request.method()) {
+        ("/", &Method::GET) => return v1(backend()?, app).await,
+        ("/v3/client_info", &Method::GET | &Method::HEAD) => {
+            let profile = app.registry.config.backend(backend()?).profile();
+            return Ok(json(serde_json::json!(profile)));
+        }
+        ("/v3/get_headers", &Method::POST) => {
+            return headers(backend()?, app, request.into_body()).await;
+        }
+        ("/v3/provisioning_session", &Method::GET) => return provision(backend()?, app, request),
+        ("/" | "/v3/provisioning_session", _) => "GET",
+        ("/v3/client_info", _) => "GET, HEAD",
+        ("/v3/get_headers", _) => "POST",
+        _ => return Err(StatusCode::NOT_FOUND),
+    };
+    let mut response = empty(StatusCode::METHOD_NOT_ALLOWED);
     response
+        .headers_mut()
+        .insert(header::ALLOW, HeaderValue::from_static(allow));
+    Ok(response)
+}
+
+async fn within<T, E>(budget: Duration, work: impl Future<Output = Result<T, E>>) -> Option<T> {
+    timeout(budget, work).await.ok()?.ok()
+}
+fn permit(slots: &Arc<Semaphore>) -> Result<OwnedSemaphorePermit, StatusCode> {
+    slots
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
 }
 fn spawn_worker<T: Send + 'static>(
-    permit: tokio::sync::OwnedSemaphorePermit,
+    permit: OwnedSemaphorePermit,
     work: impl FnOnce() -> T + Send + 'static,
-) -> tokio::task::JoinHandle<T> {
+) -> JoinHandle<T> {
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
         work()
     })
 }
-fn decode_headers(
-    bytes: &[u8],
-) -> Result<(anisette::protocol::Identifier, Vec<u8>), anisette::protocol::InputError> {
+
+async fn v1(backend: Backend, app: Arc<App>) -> Reply {
+    let mut sender = app.registry.existing_v1_sender(backend);
+    if sender.is_none() {
+        let task = spawn_worker(permit(&app.v1_init)?, move || {
+            app.registry.v1_sender(backend)
+        });
+        sender = within(EXECUTION_WAIT, task).await.and_then(Result::ok);
+    }
+    if let Some(sender) = sender {
+        let (reply, receive) = oneshot::channel();
+        sender
+            .try_send(reply)
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        if let Some(value) = within(EXECUTION_WAIT, receive).await {
+            return Ok(json(value));
+        }
+    }
+    let mut response = failure("V1 worker unavailable");
+    *response.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
+    Ok(response)
+}
+fn decode_headers(bytes: &[u8]) -> Result<(Identifier, Vec<u8>), InputError> {
     parse_message::<HeadersRequest>(bytes)?.decode()
 }
-async fn headers(app: App, backend: Backend, bytes: &[u8]) -> Response {
-    let (identifier, state) = match decode_headers(bytes) {
-        Ok(v) => v,
-        Err(_) => return failure("invalid identifier or state"),
+async fn headers(backend: Backend, app: Arc<App>, body: Incoming) -> Reply {
+    let body = Limited::new(body, MAX_MESSAGE_BYTES).collect();
+    let bytes = match timeout(CLIENT_WAIT, body).await {
+        Ok(Ok(body)) => body.to_bytes(),
+        Ok(Err(e)) if e.is::<LengthLimitError>() => return Err(StatusCode::PAYLOAD_TOO_LARGE),
+        Ok(Err(_)) => return Err(StatusCode::BAD_REQUEST),
+        Err(_) => return Err(StatusCode::REQUEST_TIMEOUT),
     };
-    let Ok(permit) = app.headers.try_acquire_owned() else {
-        return empty(StatusCode::SERVICE_UNAVAILABLE);
+    let Ok((identifier, state)) = decode_headers(&bytes) else {
+        return Ok(failure("invalid identifier or state"));
     };
-    let task = spawn_worker(permit, move || {
-        let assets = app
-            .registry
-            .assets(backend)
-            .map_err(|_| "requested backend unavailable")?;
-        let fallback = app.registry.config.backend(backend).v3_fallback;
-        backend::headers(&assets, identifier, &state, fallback)
+    const RESTORE_ERROR: &str = "state restoration or OTP generation failed";
+    let task = spawn_worker(permit(&app.headers)?, move || {
+        let restore = app.registry.v3_device_factory(backend, Some(&state))?;
+        restore(identifier)
+            .and_then(Device::v3_headers)
+            .map_err(|_| RESTORE_ERROR)
     });
-    match tokio::time::timeout(EXECUTION_WAIT, task).await {
-        Ok(Ok(Ok(value))) => json(value),
-        Ok(Ok(Err(message))) => failure(message),
-        _ => failure("state restoration or OTP generation failed"),
-    }
+    Ok(within(EXECUTION_WAIT, task)
+        .await
+        .unwrap_or(Err(RESTORE_ERROR))
+        .map_or_else(failure, json))
 }
+
 fn upgrade_response<B>(request: &Request<B>) -> Result<Response, ()> {
     if request.headers().contains_key(header::ORIGIN) {
         return Err(());
@@ -299,7 +276,7 @@ fn upgrade_response<B>(request: &Request<B>) -> Result<Response, ()> {
     if STANDARD.decode(key.as_bytes()).map_err(|_| ())?.len() != 16 {
         return Err(());
     }
-    tungstenite::handshake::server::create_response_with_body(request, || Full::new(Bytes::new()))
+    tungstenite::handshake::server::create_response_with_body(request, Full::default)
         .map_err(|_| ())
 }
 fn websocket_config() -> WebSocketConfig {
@@ -308,20 +285,14 @@ fn websocket_config() -> WebSocketConfig {
         .max_frame_size(Some(MAX_MESSAGE_BYTES))
         .max_write_buffer_size(MAX_MESSAGE_BYTES + 65536)
 }
-fn provision(app: App, backend: Backend, mut request: Request<Incoming>) -> Response {
-    let response = match upgrade_response(&request) {
-        Ok(r) => r,
-        Err(()) => return empty(StatusCode::BAD_REQUEST),
-    };
-    let Ok(permit) = app.sessions.try_acquire_owned() else {
-        return empty(StatusCode::SERVICE_UNAVAILABLE);
-    };
+fn provision(backend: Backend, app: Arc<App>, mut request: Request<Incoming>) -> Reply {
+    let response = upgrade_response(&request).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let permit = permit(&app.sessions)?;
+    let stopping = app.stopping.clone();
     tokio::spawn(async move {
-        let upgraded =
-            match tokio::time::timeout(CLIENT_WAIT, hyper::upgrade::on(&mut request)).await {
-                Ok(Ok(u)) => u,
-                _ => return,
-            };
+        let Some(upgraded) = within(CLIENT_WAIT, hyper::upgrade::on(&mut request)).await else {
+            return;
+        };
         let socket = WebSocketStream::from_raw_socket(
             TokioIo::new(upgraded),
             Role::Server,
@@ -329,106 +300,73 @@ fn provision(app: App, backend: Backend, mut request: Request<Incoming>) -> Resp
         )
         .await;
         let (sender, mut receiver) = mpsc::channel::<Command>(1);
-        let registry = app.registry.clone();
         let task = spawn_worker(permit, move || {
-            let assets = registry.assets(backend);
-            let mut session = Session::<Context>::new();
-            while let Some((bytes, reply)) = receiver.blocking_recv() {
-                if reply.is_closed() {
-                    break;
-                }
-                let Some(value) = session.receive(&bytes, |id| {
-                    let assets = assets.as_ref().map_err(|_| "backend unavailable")?;
-                    Context::new(assets, id, registry.config.backend(backend).v3_fallback)
-                }) else {
+            let open = app.registry.v3_device_factory(backend, None);
+            let mut session = Session::<Device>::new();
+            while let Some((bytes, reply)) = receiver.blocking_recv()
+                && !reply.is_closed()
+            {
+                let Some(value) = session.receive(&bytes, |id| open?(id)) else {
                     break;
                 };
-                if reply.send(value).is_err() || session.is_closed() {
+                let closed = session.is_closed();
+                if reply.send((value, closed)).is_err() || closed {
                     break;
                 }
             }
         });
-        conversation(socket, sender, app.stopping).await;
+        conversation(socket, sender, stopping).await;
         let _ = task.await;
     });
-    response
+    Ok(response)
 }
-async fn send<S: AsyncRead + AsyncWrite + Unpin>(
-    socket: &mut WebSocketStream<S>,
-    value: Value,
-) -> bool {
-    matches!(
-        tokio::time::timeout(
-            CLIENT_WAIT,
-            socket.send(Message::Text(value.to_string().into()))
-        )
-        .await,
-        Ok(Ok(()))
-    )
-}
+
 async fn conversation<S: AsyncRead + AsyncWrite + Unpin>(
     mut socket: WebSocketStream<S>,
     sender: mpsc::Sender<Command>,
     mut stopping: watch::Receiver<bool>,
 ) {
-    if *stopping.borrow() || !send(&mut socket, Session::<Context>::initial_message()).await {
+    let send = async |socket: &mut WebSocketStream<S>, value: Value| {
+        let message = Message::text(value.to_string());
+        within(CLIENT_WAIT, socket.send(message)).await.is_some()
+    };
+    if *stopping.borrow() || !send(&mut socket, Session::<Device>::initial_message()).await {
         return;
     }
-    let timeout_message =
-        serde_json::to_value(ServerMessage::Timeout).expect("ServerMessage serializes");
+    let timed_out = || (serde_json::json!(ServerMessage::Timeout), true);
     loop {
-        let input = tokio::select! {
-            _ = stopping.changed() => break,
-            input = tokio::time::timeout(CLIENT_WAIT, async {
-                for _ in 0..16 {
-                    match socket.next().await {
-                        Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
-                        input => return input,
-                    }
-                }
-                None
-            }) => input,
+        let exchange = async {
+            let mut frames = socket
+                .by_ref()
+                .take(16)
+                .skip_while(|item| ready(matches!(item, Ok(Message::Ping(_) | Message::Pong(_)))));
+            let frame = match timeout(CLIENT_WAIT, frames.next()).await {
+                Ok(Some(Ok(m @ (Message::Text(_) | Message::Binary(_))))) => m,
+                Err(_) => return Some(timed_out()),
+                _ => return None,
+            };
+            let (reply, receive) = oneshot::channel();
+            sender.try_send((frame.into_data(), reply)).ok()?;
+            let reply = within(EXECUTION_WAIT, receive).await;
+            Some(reply.unwrap_or_else(timed_out))
         };
-        let bytes = match input {
-            Ok(Some(Ok(Message::Text(s)))) => s.as_bytes().to_vec(),
-            Ok(Some(Ok(Message::Binary(b)))) => b.to_vec(),
-            Err(_) => {
-                send(&mut socket, timeout_message).await;
-                break;
-            }
-            _ => break,
-        };
-        let (reply, receive) = oneshot::channel();
-        if sender.try_send((bytes, reply)).is_err() {
-            break;
-        }
-        let value = tokio::select! {
+        let (value, closed) = tokio::select! {
             _ = stopping.changed() => break,
-            value = tokio::time::timeout(EXECUTION_WAIT, receive) => match value {
-                Ok(Ok(value)) => value,
-                _ => {
-                    send(&mut socket, timeout_message).await;
-                    break;
-                }
+            reply = exchange => match reply {
+                Some(reply) => reply,
+                None => break,
             },
         };
-        let closed = !matches!(
-            value["result"].as_str(),
-            Some("GiveStartProvisioningData" | "GiveEndProvisioningData")
-        );
         if !send(&mut socket, value).await || closed {
             break;
         }
     }
     drop(sender);
-    let _ = tokio::time::timeout(
-        CLIENT_WAIT,
-        socket.send(Message::Close(Some(CloseFrame {
-            code: CloseCode::Normal,
-            reason: "".into(),
-        }))),
-    )
-    .await;
+    let close = CloseFrame {
+        code: CloseCode::Normal,
+        reason: "".into(),
+    };
+    let _ = timeout(CLIENT_WAIT, socket.close(Some(close))).await;
 }
 
 #[cfg(test)]
@@ -439,20 +377,19 @@ mod tests {
         metadata, mpsc, select_backend, spawn_worker, upgrade_response, watch, websocket_config,
     };
     use futures_util::SinkExt;
-    use tokio_tungstenite::{connect_async, tungstenite::Message as ClientMessage};
+    use tokio::{net::TcpStream, time};
+    use tokio_tungstenite::{
+        WebSocketStream, accept_async_with_config, client_async, tungstenite::Message,
+    };
     #[tokio::test]
     async fn timed_out_request_keeps_capacity_until_worker_exits() {
         let slots = Arc::new(Semaphore::new(1));
         let permit = slots.clone().acquire_owned().await.unwrap();
         let (release, wait) = std::sync::mpsc::channel();
         let task = spawn_worker(permit, move || {
-            wait.recv_timeout(Duration::from_secs(5)).unwrap();
+            wait.recv().unwrap();
         });
-        assert!(
-            tokio::time::timeout(Duration::from_millis(20), task)
-                .await
-                .is_err()
-        );
+        assert!(time::timeout(Duration::ZERO, task).await.is_err());
         assert!(slots.clone().try_acquire_owned().is_err());
         release.send(()).unwrap();
         let _recovered = tokio::time::timeout(Duration::from_secs(2), slots.acquire())
@@ -460,98 +397,125 @@ mod tests {
             .unwrap()
             .unwrap();
     }
-    async fn ws_message(
-        socket: &mut tokio_tungstenite::WebSocketStream<
-            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
-        >,
-    ) -> Value {
-        let message = tokio::time::timeout(Duration::from_secs(5), socket.next())
+    type Client = WebSocketStream<TcpStream>;
+
+    struct Worker {
+        commands: mpsc::Receiver<Command>,
+        stop: watch::Sender<bool>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    async fn connect() -> (Client, Worker) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (client, (server, _)) =
+            tokio::try_join!(TcpStream::connect(addr), listener.accept()).unwrap();
+        let ((client, _), server) = tokio::try_join!(
+            client_async(format!("ws://{addr}/ws"), client),
+            accept_async_with_config(server, Some(websocket_config())),
+        )
+        .unwrap();
+        let (stop, stopping) = watch::channel(false);
+        let (sender, commands) = mpsc::channel(1);
+        let task = tokio::spawn(conversation(server, sender, stopping));
+        (
+            client,
+            Worker {
+                commands,
+                stop,
+                task,
+            },
+        )
+    }
+
+    async fn message(client: &mut Client) -> Message {
+        time::timeout(Duration::from_secs(5), client.next())
             .await
             .unwrap()
             .unwrap()
-            .unwrap();
-        serde_json::from_str(message.to_text().unwrap()).unwrap()
+            .unwrap()
+    }
+
+    async fn expect(client: &mut Client, result: &str) {
+        let reply = message(client).await;
+        let value: Value = serde_json::from_str(reply.to_text().unwrap()).unwrap();
+        assert_eq!(value["result"], result);
+    }
+
+    impl Worker {
+        async fn step(&mut self, client: &mut Client, input: Message, result: &str, closed: bool) {
+            client.send(input).await.unwrap();
+            let (bytes, reply) = self.commands.recv().await.unwrap();
+            assert_eq!(bytes, "{}");
+            reply
+                .send((serde_json::json!({"result": result}), closed))
+                .unwrap();
+            expect(client, result).await;
+        }
+        async fn released(mut self) {
+            time::timeout(Duration::from_secs(5), self.task)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(self.commands.recv().await.is_none());
+        }
     }
 
     #[tokio::test]
     async fn websocket_transport_with_stub_worker_closes_and_releases_channels() {
-        let (stop, stopping) = watch::channel(false);
-        let (events, mut drops) = mpsc::channel::<()>(8);
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("ws://{}/ws", listener.local_addr().unwrap());
-        let server = tokio::spawn(async move {
-            loop {
-                let (stream, _) = listener.accept().await.unwrap();
-                let stopping = stopping.clone();
-                let events = events.clone();
-                tokio::spawn(async move {
-                    let socket = tokio_tungstenite::accept_async_with_config(
-                        stream,
-                        Some(websocket_config()),
-                    )
-                    .await
-                    .unwrap();
-                    let (sender, mut receiver) = mpsc::channel::<Command>(1);
-                    let worker = tokio::spawn(async move {
-                        for result in [
-                            "GiveStartProvisioningData",
-                            "GiveEndProvisioningData",
-                            "ProvisioningSuccess",
-                        ] {
-                            let Some((_, reply)) = receiver.recv().await else {
-                                break;
-                            };
-                            if reply.send(serde_json::json!({"result": result})).is_err() {
-                                break;
-                            }
-                        }
-                        let _ = events.send(()).await;
-                    });
-                    conversation(socket, sender, stopping).await;
-                    worker.await.unwrap();
-                });
-            }
-        });
-        let (mut socket, _) = connect_async(&url).await.unwrap();
-        assert_eq!(ws_message(&mut socket).await["result"], "GiveIdentifier");
-        for expected in [
-            "GiveStartProvisioningData",
-            "GiveEndProvisioningData",
-            "ProvisioningSuccess",
-        ] {
-            socket.send(ClientMessage::Text("{}".into())).await.unwrap();
-            assert_eq!(ws_message(&mut socket).await["result"], expected);
-        }
-        assert!(matches!(
-            socket.next().await.unwrap().unwrap(),
-            ClientMessage::Close(_)
-        ));
-        drops.recv().await.unwrap();
+        let (mut client, mut worker) = connect().await;
+        expect(&mut client, "GiveIdentifier").await;
+        let text = Message::text("{}");
+        worker
+            .step(
+                &mut client,
+                text.clone(),
+                "GiveStartProvisioningData",
+                false,
+            )
+            .await;
+        worker
+            .step(
+                &mut client,
+                Message::binary(b"{}".as_slice()),
+                "GiveEndProvisioningData",
+                false,
+            )
+            .await;
+        worker
+            .step(&mut client, text, "ProvisioningSuccess", true)
+            .await;
+        assert!(matches!(message(&mut client).await, Message::Close(_)));
+        worker.released().await;
 
-        let (mut socket, _) = connect_async(&url).await.unwrap();
-        ws_message(&mut socket).await;
-        assert_eq!(ws_message(&mut socket).await["result"], "Timeout");
-        drops.recv().await.unwrap();
+        let (mut client, worker) = connect().await;
+        expect(&mut client, "GiveIdentifier").await;
+        time::pause();
+        time::advance(super::CLIENT_WAIT).await;
+        time::resume();
+        expect(&mut client, "Timeout").await;
+        worker.released().await;
 
-        let (socket, _) = connect_async(&url).await.unwrap();
-        drop(socket);
-        tokio::time::timeout(Duration::from_secs(5), drops.recv())
-            .await
-            .unwrap()
-            .unwrap();
+        let (client, worker) = connect().await;
+        drop(client);
+        worker.released().await;
 
-        let (mut socket, _) = connect_async(&url).await.unwrap();
-        ws_message(&mut socket).await;
-        stop.send(true).unwrap();
-        assert!(matches!(
-            socket.next().await.unwrap().unwrap(),
-            ClientMessage::Close(_)
-        ));
-        tokio::time::timeout(Duration::from_secs(5), drops.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        server.abort();
+        let (mut client, worker) = connect().await;
+        expect(&mut client, "GiveIdentifier").await;
+        worker.stop.send(true).unwrap();
+        assert!(matches!(message(&mut client).await, Message::Close(_)));
+        worker.released().await;
+    }
+    #[tokio::test]
+    async fn websocket_shutdown_cancels_a_pending_command() {
+        let (mut client, mut worker) = connect().await;
+        expect(&mut client, "GiveIdentifier").await;
+        client.send(Message::text("{}")).await.unwrap();
+        let (_, reply) = worker.commands.recv().await.unwrap();
+        worker.stop.send(true).unwrap();
+        assert!(matches!(message(&mut client).await, Message::Close(_)));
+        assert!(reply.is_closed());
+        worker.released().await;
     }
     #[test]
     fn metadata_disables_caching_and_identifies_implementation() {

@@ -1,13 +1,14 @@
 //! Apple device provisioning over HTTPS. Never accepts Apple account credentials.
 use crate::protocol::{
-    ClientInfo, Identifier, MAX_HEADER_BYTES, MAX_SERIAL_BYTES, decode_binary, valid_header_value,
+    ClientInfo, Identifier, MAX_FIELD_BYTES, MAX_HEADER_BYTES, MAX_SERIAL_BYTES, decode_binary,
+    valid_header_value,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use plist::{Dictionary, Value};
 use reqwest::{
     Certificate,
     blocking::{Client, RequestBuilder},
-    header::{HeaderMap, HeaderName, HeaderValue},
+    header::{HeaderMap, HeaderValue},
     redirect,
 };
 use sha2::{Digest, Sha256};
@@ -17,7 +18,6 @@ use std::{
     time::Duration,
 };
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
-const MAX_FIELD_BYTES: usize = 65536;
 fn field<'a>(v: &'a Value, key: &str) -> Result<&'a Value> {
     v.as_dictionary()
         .and_then(|d| d.get(key))
@@ -139,33 +139,22 @@ impl ProvisioningHeaders<'_> {
         let device = Identifier::from_bytes(identifier).uuid();
         let lu = local_user_id(identifier);
         let mut headers = HeaderMap::new();
+        let max = MAX_HEADER_BYTES;
         for (name, value, limit) in [
-            ("X-Mme-Device-Id", device.as_str(), MAX_HEADER_BYTES),
-            ("X-Apple-I-MD-LU", lu.as_str(), MAX_HEADER_BYTES),
-            ("X-Apple-I-SRL-NO", self.serial, MAX_SERIAL_BYTES),
-            (
-                "X-MMe-Client-Info",
-                self.profile.client_info,
-                MAX_HEADER_BYTES,
-            ),
-            ("User-Agent", self.profile.user_agent, MAX_HEADER_BYTES),
-            (
-                "X-Apple-Client-App-Name",
-                self.client_app_name,
-                MAX_HEADER_BYTES,
-            ),
-            (
-                "Content-Type",
-                "application/x-www-form-urlencoded",
-                MAX_HEADER_BYTES,
-            ),
+            ("x-mme-device-id", device.as_str(), max),
+            ("x-apple-i-md-lu", lu.as_str(), max),
+            ("x-apple-i-srl-no", self.serial, MAX_SERIAL_BYTES),
+            ("x-mme-client-info", self.profile.client_info, max),
+            ("user-agent", self.profile.user_agent, max),
+            ("x-apple-client-app-name", self.client_app_name, max),
+            ("content-type", "application/x-www-form-urlencoded", max),
         ] {
             if !valid_header_value(value, limit) {
                 return Err("invalid provisioning header".into());
             }
             let mut value = HeaderValue::from_str(value)?;
             value.set_sensitive(true);
-            headers.insert(HeaderName::from_bytes(name.as_bytes())?, value);
+            headers.insert(name, value);
         }
         Ok(headers)
     }

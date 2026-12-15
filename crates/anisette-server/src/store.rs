@@ -4,7 +4,10 @@ use anisette::protocol::{
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 #[cfg(unix)]
-use std::fs;
+use std::{
+    fs,
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+};
 use std::{
     fs::{File, OpenOptions},
     io::{self, Read, Write},
@@ -34,10 +37,10 @@ pub struct HeaderIdentity {
 impl HeaderIdentity {
     pub fn validate(&self) -> io::Result<()> {
         anisette::protocol::Identifier::from_uuid(&self.device_id)
-            .map_err(|_| invalid("invalid saved device UUID"))?;
+            .map_err(|_| io::Error::other("invalid saved device UUID"))?;
         let hex = |value: &[u8]| value.len() == 64 && value.iter().all(u8::is_ascii_hexdigit);
         if !hex(self.local_user_id.as_bytes()) {
-            return Err(invalid("invalid saved local UUID header"));
+            return Err(io::Error::other("invalid saved local UUID header"));
         }
         for (value, max) in [
             (&self.serial, MAX_SERIAL_BYTES),
@@ -45,7 +48,7 @@ impl HeaderIdentity {
             (&self.user_agent, MAX_HEADER_BYTES),
         ] {
             if !valid_header_value(value, max) {
-                return Err(invalid("invalid saved identity header"));
+                return Err(io::Error::other("invalid saved identity header"));
             }
         }
         Ok(())
@@ -59,8 +62,11 @@ pub struct Store {
     backend: &'static str,
     _lock: File,
 }
-fn invalid(message: &'static str) -> io::Error {
-    io::Error::other(message)
+#[cfg(unix)]
+fn private(metadata: &fs::Metadata) -> bool {
+    // SAFETY: geteuid takes no arguments and has no caller preconditions.
+    let uid = unsafe { libc::geteuid() };
+    metadata.uid() == uid && metadata.mode() & 0o077 == 0
 }
 
 impl Store {
@@ -68,13 +74,12 @@ impl Store {
         #[cfg(not(unix))]
         {
             let _ = (path, backend);
-            return Err(invalid(
+            return Err(io::Error::other(
                 "private state storage is not implemented on this host",
             ));
         }
         #[cfg(unix)]
         {
-            use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
             match fs::DirBuilder::new().mode(0o700).create(path) {
                 Ok(()) => {}
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
@@ -82,14 +87,8 @@ impl Store {
             }
             let metadata = fs::symlink_metadata(path)?;
             // The private directory prevents another user replacing files between checks.
-            if !metadata.is_dir()
-                || metadata.mode() & 0o077 != 0
-                || metadata.uid() != {
-                    // SAFETY: geteuid takes no arguments and has no caller preconditions.
-                    unsafe { libc::geteuid() }
-                }
-            {
-                return Err(invalid(
+            if !metadata.is_dir() || !private(&metadata) {
+                return Err(io::Error::other(
                     "state directory must be owned by this user and mode 0700",
                 ));
             }
@@ -103,8 +102,9 @@ impl Store {
                 .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
                 .open(directory.join("identity.lock"))?;
             Self::check_file(&lock)?;
-            lock.try_lock()
-                .map_err(|_| invalid("state directory already in use or cannot be locked"))?;
+            lock.try_lock().map_err(|_| {
+                io::Error::other("state directory already in use or cannot be locked")
+            })?;
             Ok(Self {
                 directory,
                 backend,
@@ -116,22 +116,13 @@ impl Store {
     fn check_file(file: &File) -> io::Result<()> {
         let metadata = file.metadata()?;
         if !metadata.is_file() {
-            return Err(invalid("state must be a regular file"));
+            return Err(io::Error::other("state must be a regular file"));
         }
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            if metadata.mode() & 0o077 != 0
-                || metadata.uid() != {
-                    // SAFETY: geteuid takes no arguments and has no caller preconditions.
-                    unsafe { libc::geteuid() }
-                }
-                || metadata.nlink() != 1
-            {
-                return Err(invalid(
-                    "state file must be private, owned, and have one link",
-                ));
-            }
+        if !private(&metadata) || metadata.nlink() != 1 {
+            return Err(io::Error::other(
+                "state file must be private, owned, and have one link",
+            ));
         }
         Ok(())
     }
@@ -140,10 +131,7 @@ impl Store {
         let mut options = OpenOptions::new();
         options.read(true);
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-        }
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
         let file = match options.open(self.directory.join("identity.json")) {
             Ok(f) => f,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -153,15 +141,15 @@ impl Store {
         let mut bytes = vec![];
         file.take(MAX_RECORD + 1).read_to_end(&mut bytes)?;
         if bytes.len() as u64 > MAX_RECORD {
-            return Err(invalid("state too large"));
+            return Err(io::Error::other("state too large"));
         }
         let record: Record =
-            serde_json::from_slice(&bytes).map_err(|_| invalid("invalid state record"))?;
+            serde_json::from_slice(&bytes).map_err(|_| io::Error::other("invalid state record"))?;
         if record.version != 1 || record.backend != self.backend {
-            return Err(invalid("state backend/version mismatch"));
+            return Err(io::Error::other("state backend/version mismatch"));
         }
         let bytes = decode_binary(&record.adi_pb, MAX_STATE_BYTES)
-            .map_err(|_| invalid("invalid state bytes"))?;
+            .map_err(|_| io::Error::other("invalid state bytes"))?;
         record.headers.validate()?;
         Ok(Some((record.identifier, bytes, record.headers)))
     }
@@ -173,7 +161,7 @@ impl Store {
         headers: &HeaderIdentity,
     ) -> io::Result<()> {
         if bytes.is_empty() || bytes.len() > MAX_STATE_BYTES {
-            return Err(invalid("invalid state size"));
+            return Err(io::Error::other("invalid state size"));
         }
         headers.validate()?;
         let record = Record {
@@ -185,7 +173,7 @@ impl Store {
         };
         let mut file = tempfile::NamedTempFile::new_in(&self.directory)?;
         serde_json::to_writer(&mut file, &record)
-            .map_err(|_| invalid("state serialization failed"))?;
+            .map_err(|_| io::Error::other("state serialization failed"))?;
         file.flush()?;
         file.as_file().sync_all()?;
         file.persist(self.directory.join("identity.json"))

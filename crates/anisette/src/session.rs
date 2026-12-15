@@ -1,13 +1,11 @@
 //! Transport-independent provisioning lifecycle; keep each instance on its backend worker.
 use crate::protocol::{
-    EndMessage, Identifier, IdentifierMessage, MAX_STATE_BYTES, ServerMessage, StartMessage,
-    decode_binary, parse_message,
+    EndMessage, Identifier, IdentifierMessage, MAX_FIELD_BYTES, MAX_STATE_BYTES, ServerMessage,
+    StartMessage, decode_binary, parse_message,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::Value;
 use std::fmt;
-
-const MAX_FIELD_BYTES: usize = 64 * 1024;
 
 /// Backends must bound execution and clean up partial starts on error.
 /// No Send/Sync requirement: an emulator may be confined to its creating worker.
@@ -32,25 +30,35 @@ pub trait ProvisioningContext {
     fn cancel(&mut self);
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Phase {
-    Identifier,
+enum Step {
     Start,
     End,
+}
+
+enum Phase<B> {
+    Identifier,
+    Active(B, Step),
     Closed,
 }
 
 pub struct Session<B: ProvisioningContext> {
-    phase: Phase,
-    backend: Option<B>,
-    pending: bool,
+    phase: Phase<B>,
 }
 
 impl<B: ProvisioningContext> fmt::Debug for Session<B> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let phase = match self.phase {
+            Phase::Identifier => "Identifier",
+            Phase::Active(_, Step::Start) => "Start",
+            Phase::Active(_, Step::End) => "End",
+            Phase::Closed => "Closed",
+        };
         f.debug_struct("Session")
-            .field("phase", &self.phase)
-            .field("pending", &self.pending)
+            .field("phase", &format_args!("{phase}"))
+            .field(
+                "pending",
+                &matches!(self.phase, Phase::Active(_, Step::End)),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -59,8 +67,6 @@ impl<B: ProvisioningContext> Default for Session<B> {
     fn default() -> Self {
         Self {
             phase: Phase::Identifier,
-            backend: None,
-            pending: false,
         }
     }
 }
@@ -82,7 +88,7 @@ impl<B: ProvisioningContext> Session<B> {
 
     #[must_use]
     pub fn is_closed(&self) -> bool {
-        self.phase == Phase::Closed
+        matches!(self.phase, Phase::Closed)
     }
 
     /// `create` is called exactly once, after a valid identifier, on the backend worker.
@@ -91,127 +97,84 @@ impl<B: ProvisioningContext> Session<B> {
     where
         F: FnOnce(Identifier) -> Result<B, E>,
     {
-        let reply = match self.phase {
+        let start_error = |message| ServerMessage::StartProvisioningError { message };
+        let end_error = |message| ServerMessage::EndProvisioningError { message };
+        let encoded;
+        let reply = match &mut self.phase {
             Phase::Closed => return None,
             Phase::Identifier => {
-                let identifier = parse_message::<IdentifierMessage>(bytes)
-                    .and_then(|m| Identifier::decode(&m.identifier));
-                match identifier {
-                    Err(_) => self.fail(ServerMessage::InvalidIdentifier),
-                    Ok(id) => match create(id) {
-                        Err(_) => self.fail(ServerMessage::StartProvisioningError {
-                            message: "backend initialization failed",
-                        }),
-                        Ok(backend) => {
-                            self.backend = Some(backend);
-                            self.phase = Phase::Start;
-                            reply_value(ServerMessage::GiveStartProvisioningData)
-                        }
-                    },
-                }
+                let Ok(id) = parse_message::<IdentifierMessage>(bytes)
+                    .and_then(|m| Identifier::decode(&m.identifier))
+                else {
+                    return self.fail(ServerMessage::InvalidIdentifier);
+                };
+                let Ok(backend) = create(id) else {
+                    return self.fail(start_error("backend initialization failed"));
+                };
+                self.phase = Phase::Active(backend, Step::Start);
+                ServerMessage::GiveStartProvisioningData
             }
-            Phase::Start => {
-                let spim = parse_message::<StartMessage>(bytes)
-                    .and_then(|m| decode_binary(&m.spim, MAX_FIELD_BYTES));
-                match spim {
-                    Err(_) => self.fail(ServerMessage::StartProvisioningError {
-                        message: "invalid provisioning data",
-                    }),
-                    Ok(spim) => {
-                        let result = self
-                            .backend
-                            .as_mut()
-                            .expect("backend established before start")
-                            .start(&spim);
-                        match result {
-                            Err(_) => self.fail(ServerMessage::StartProvisioningError {
-                                message: "start provisioning failed",
-                            }),
-                            Ok(cpim) => {
-                                self.pending = true;
-                                if cpim.is_empty() || cpim.len() > MAX_STATE_BYTES {
-                                    self.fail(ServerMessage::StartProvisioningError {
-                                        message: "invalid backend output",
-                                    })
-                                } else {
-                                    self.phase = Phase::End;
-                                    let encoded = STANDARD.encode(cpim);
-                                    reply_value(ServerMessage::GiveEndProvisioningData {
-                                        cpim: &encoded,
-                                    })
-                                }
-                            }
-                        }
-                    }
+            Phase::Active(backend, step @ Step::Start) => {
+                let Ok(spim) = parse_message::<StartMessage>(bytes)
+                    .and_then(|m| decode_binary(&m.spim, MAX_FIELD_BYTES))
+                else {
+                    return self.fail(start_error("invalid provisioning data"));
+                };
+                let Ok(cpim) = backend.start(&spim) else {
+                    return self.fail(start_error("start provisioning failed"));
+                };
+                // A successful start needs cancellation even if its output is invalid.
+                *step = Step::End;
+                if cpim.is_empty() || cpim.len() > MAX_STATE_BYTES {
+                    return self.fail(start_error("invalid backend output"));
                 }
+                encoded = STANDARD.encode(cpim);
+                ServerMessage::GiveEndProvisioningData { cpim: &encoded }
             }
-            Phase::End => {
-                let end = parse_message::<EndMessage>(bytes).and_then(|m| {
+            Phase::Active(backend, Step::End) => {
+                let Ok((ptm, tk, routing)) = parse_message::<EndMessage>(bytes).and_then(|m| {
                     Ok((
                         decode_binary(&m.ptm, MAX_FIELD_BYTES)?,
                         decode_binary(&m.tk, MAX_FIELD_BYTES)?,
                         m.routing,
                     ))
-                });
-                match end {
-                    Err(_) => self.fail(ServerMessage::EndProvisioningError {
-                        message: "invalid provisioning data",
-                    }),
-                    Ok((ptm, tk, routing)) => {
-                        let result = self
-                            .backend
-                            .as_mut()
-                            .expect("backend established before end")
-                            .finish(&ptm, &tk, routing);
-                        match result {
-                            Err(_) => self.fail(ServerMessage::EndProvisioningError {
-                                message: "end provisioning failed",
-                            }),
-                            Ok(state) => {
-                                // A successful finish consumes the native provisioning handle.
-                                self.pending = false;
-                                if state.is_empty() || state.len() > MAX_STATE_BYTES {
-                                    self.fail(ServerMessage::EndProvisioningError {
-                                        message: "invalid backend output",
-                                    })
-                                } else {
-                                    self.close();
-                                    let encoded = STANDARD.encode(state);
-                                    reply_value(ServerMessage::ProvisioningSuccess {
-                                        adi_pb: &encoded,
-                                    })
-                                }
-                            }
-                        }
-                    }
+                }) else {
+                    return self.fail(end_error("invalid provisioning data"));
+                };
+                let Ok(state) = backend.finish(&ptm, &tk, routing) else {
+                    return self.fail(end_error("end provisioning failed"));
+                };
+                // Finish consumes the native handle before state validation.
+                self.phase = Phase::Closed;
+                if state.is_empty() || state.len() > MAX_STATE_BYTES {
+                    return Some(reply_value(end_error("invalid backend output")));
                 }
+                encoded = STANDARD.encode(state);
+                ServerMessage::ProvisioningSuccess { adi_pb: &encoded }
             }
         };
-        Some(reply)
+        Some(reply_value(reply))
     }
 
     pub fn timeout(&mut self) -> Option<Value> {
         if self.is_closed() {
             return None;
         }
-        Some(self.fail(ServerMessage::Timeout))
+        self.fail(ServerMessage::Timeout)
     }
 
     /// Called on disconnect/shutdown; Drop is a final guard for all exit paths.
     pub fn close(&mut self) {
-        if self.pending {
-            self.pending = false;
-            if let Some(backend) = self.backend.as_mut() {
-                backend.cancel();
-            }
+        if let Phase::Active(mut backend, Step::End) =
+            std::mem::replace(&mut self.phase, Phase::Closed)
+        {
+            backend.cancel();
         }
-        self.backend = None;
-        self.phase = Phase::Closed;
     }
 
-    fn fail(&mut self, message: ServerMessage<'_>) -> Value {
+    fn fail(&mut self, message: ServerMessage<'_>) -> Option<Value> {
         self.close();
-        reply_value(message)
+        Some(reply_value(message))
     }
 }
 

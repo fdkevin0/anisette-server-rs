@@ -9,14 +9,15 @@ use anisette::{
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use clap::ValueEnum;
+use once_cell::sync::OnceCell;
 use serde_json::Value;
 use std::{
     num::NonZeroU64,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, mpsc},
+    sync::{Arc, mpsc},
     thread,
 };
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc::Sender, oneshot};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum Backend {
@@ -26,14 +27,6 @@ pub enum Backend {
 }
 
 impl Backend {
-    const fn index(self) -> usize {
-        match self {
-            Self::Android => 0,
-            Self::Macos => 1,
-            Self::Windows => 2,
-        }
-    }
-
     pub const fn name(self) -> &'static str {
         match self {
             Self::Android => "android",
@@ -61,25 +54,21 @@ impl Backend {
     }
 
     pub const fn compiled_profile(self) -> ClientInfo<'static> {
-        match self {
-            Self::Macos => ClientInfo {
-                client_info: adi_macos::provisioning::CLIENT_INFO,
-                user_agent: adi_macos::provisioning::USER_AGENT,
-            },
-            Self::Android => ClientInfo {
-                client_info: adi_android::CLIENT_INFO,
-                user_agent: adi_android::USER_AGENT,
-            },
+        use adi_macos::provisioning as macos;
+        let (client_info, user_agent) = match self {
+            Self::Macos => (macos::CLIENT_INFO, macos::USER_AGENT),
+            Self::Android => (adi_android::CLIENT_INFO, adi_android::USER_AGENT),
             // Windows CoreADI comes from iTunes; GSA rejects `com.apple.akd` with HTML 403
             // for this anisette, and Windows CFNetwork omits the `Darwin/...` suffix.
-            Self::Windows => ClientInfo {
-                client_info: adi_windows::CLIENT_INFO,
-                user_agent: adi_windows::USER_AGENT,
-            },
+            Self::Windows => (adi_windows::CLIENT_INFO, adi_windows::USER_AGENT),
+        };
+        ClientInfo {
+            client_info,
+            user_agent,
         }
     }
 
-    pub fn load(self, path: &Path) -> Result<Assets, Box<dyn std::error::Error + Send + Sync>> {
+    pub fn load(self, path: &Path) -> provisioning::Result<Assets> {
         Ok(match self {
             Self::Macos => Assets::Macos(adi_macos::Binary::open(path)?),
             Self::Android => Assets::Android(adi_android::Libraries::open(path)?),
@@ -88,27 +77,12 @@ impl Backend {
     }
 }
 
-impl std::str::FromStr for Backend {
-    type Err = &'static str;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        match value {
-            "android" => Ok(Self::Android),
-            "macos" => Ok(Self::Macos),
-            "windows" => Ok(Self::Windows),
-            _ => Err("unknown backend"),
-        }
-    }
-}
-
-#[derive(Debug)]
 pub struct Registry {
-    default: Backend,
+    pub default: Backend,
     pub config: Arc<RuntimeConfig>,
     state_dir: PathBuf,
-    assets: [Mutex<Option<Arc<Assets>>>; 3],
-    v1_senders: [Mutex<Option<tokio::sync::mpsc::Sender<V1Request>>>; 3],
-    v1_joins: Mutex<Option<Vec<thread::JoinHandle<()>>>>,
+    assets: [OnceCell<Arc<Assets>>; 3],
+    workers: [OnceCell<V1Worker>; 3],
 }
 
 impl Registry {
@@ -119,7 +93,7 @@ impl Registry {
     ) -> Result<Arc<Self>, String> {
         let default = default_assets.backend();
         let mut registry = Self::new(default, state_dir, config);
-        registry.assets[default.index()] = Mutex::new(Some(default_assets));
+        registry.assets[default as usize] = OnceCell::with_value(default_assets);
         registry.v1_sender(default)?;
         Ok(Arc::new(registry))
     }
@@ -129,80 +103,48 @@ impl Registry {
             default,
             config: Arc::new(config),
             state_dir: state_dir.to_path_buf(),
-            assets: std::array::from_fn(|_| Mutex::new(None)),
-            v1_senders: std::array::from_fn(|_| Mutex::new(None)),
-            v1_joins: Mutex::new(Some(Vec::new())),
+            assets: Default::default(),
+            workers: Default::default(),
         }
     }
 
-    pub const fn default_backend(&self) -> Backend {
-        self.default
+    fn assets(&self, backend: Backend) -> provisioning::Result<&Arc<Assets>> {
+        self.assets[backend as usize]
+            .get_or_try_init(|| backend.load(backend.default_binary_path()).map(Arc::new))
     }
 
-    pub fn assets(&self, backend: Backend) -> Result<Arc<Assets>, String> {
-        let mut slot = self.assets[backend.index()]
-            .lock()
-            .map_err(|_| "registry lock poisoned")?;
-        if let Some(existing) = &*slot {
-            return Ok(existing.clone());
-        }
-        let loaded = Arc::new(
-            backend
-                .load(backend.default_binary_path())
-                .map_err(|e| e.to_string())?,
-        );
-        *slot = Some(loaded.clone());
-        Ok(loaded)
-    }
-
-    pub fn existing_v1_sender(
+    pub fn v3_device_factory(
         &self,
         backend: Backend,
-    ) -> Option<tokio::sync::mpsc::Sender<V1Request>> {
-        self.v1_senders[backend.index()]
-            .lock()
-            .ok()
-            .and_then(|slot| slot.clone())
+        state: Option<&[u8]>,
+    ) -> Result<impl Fn(Identifier) -> provisioning::Result<Device> + Copy, &'static str> {
+        let assets = self
+            .assets(backend)
+            .map_err(|_| "requested backend unavailable")?;
+        Ok(move |id: Identifier| assets.device(id.bytes(), state, &self.config))
     }
 
-    pub fn v1_sender(
-        &self,
-        backend: Backend,
-    ) -> Result<tokio::sync::mpsc::Sender<V1Request>, String> {
-        if let Some(existing) = self.existing_v1_sender(backend) {
-            return Ok(existing);
-        }
-        let assets = self.assets(backend)?;
-        let mut joins = self.v1_joins.lock().map_err(|_| "registry lock poisoned")?;
-        let Some(joins) = &mut *joins else {
-            return Err("server shutting down".into());
-        };
-        if let Some(existing) = self.existing_v1_sender(backend) {
-            return Ok(existing);
-        }
-        let dir = v1_state_dir(&self.state_dir, self.default, backend);
-        let worker = V1Worker::start(assets, &dir, self.config.clone())?;
-        *self.v1_senders[backend.index()]
-            .lock()
-            .map_err(|_| "registry lock poisoned")? = Some(worker.sender.clone());
-        joins.push(worker.join);
-        Ok(worker.sender)
+    pub fn existing_v1_sender(&self, backend: Backend) -> Option<V1Sender> {
+        self.workers[backend as usize]
+            .get()
+            .map(|worker| worker.sender.clone())
     }
 
-    pub fn shutdown(&self) -> Result<(), &'static str> {
-        let joins = self
-            .v1_joins
-            .lock()
-            .map_err(|_| "registry lock poisoned")?
-            .take()
-            .unwrap_or_default();
-        for slot in &self.v1_senders {
-            if let Ok(mut guard) = slot.lock() {
-                *guard = None;
+    pub fn v1_sender(&self, backend: Backend) -> Result<V1Sender, String> {
+        self.workers[backend as usize]
+            .get_or_try_init(|| V1Worker::start(self, backend))
+            .map(|worker| worker.sender.clone())
+            .map_err(|e| e.to_string())
+    }
+
+    // Call after the async runtime has dropped all request and WebSocket tasks.
+    pub fn shutdown(self: Arc<Self>) -> Result<(), &'static str> {
+        let registry = Arc::into_inner(self).ok_or("server still in use")?;
+        for cell in registry.workers {
+            if let Some(V1Worker { sender, join }) = cell.into_inner() {
+                drop(sender);
+                join.join().map_err(|_| "V1 worker panicked")?;
             }
-        }
-        for join in joins {
-            join.join().map_err(|_| "V1 worker panicked")?;
         }
         Ok(())
     }
@@ -217,109 +159,96 @@ fn v1_state_dir(state_dir: &Path, default: Backend, backend: Backend) -> PathBuf
     }
 }
 
-pub type Reply = Result<Value, &'static str>;
-pub type V1Request = oneshot::Sender<Reply>;
-#[derive(Debug)]
+type V1Sender = Sender<oneshot::Sender<Value>>;
 struct V1Worker {
-    sender: tokio::sync::mpsc::Sender<V1Request>,
+    sender: V1Sender,
     join: thread::JoinHandle<()>,
 }
 impl V1Worker {
-    fn start(
-        assets: Arc<Assets>,
-        directory: &Path,
-        config: Arc<RuntimeConfig>,
-    ) -> Result<Self, String> {
-        let store = Store::open(directory, assets.name()).map_err(|e| e.to_string())?;
-        let (sender, mut receiver) = tokio::sync::mpsc::channel::<V1Request>(4);
-        let (ready, result) = mpsc::sync_channel(1);
+    fn start(registry: &Registry, backend: Backend) -> provisioning::Result<Self> {
+        let assets = registry.assets(backend)?.clone();
+        let config = registry.config.clone();
+        let dir = v1_state_dir(&registry.state_dir, registry.default, backend);
+        let store = Store::open(&dir, backend.name())?;
+        let (ready, startup) = mpsc::sync_channel(1);
         let join = thread::Builder::new()
-            .name(format!("adi-v1-{}", assets.name()))
+            .name(format!("adi-v1-{}", backend.name()))
             .spawn(move || {
-                let ensure_provisioned = |device: &mut Device, id, headers: &HeaderIdentity| {
-                    if !device.is_machine_provisioned()? {
-                        let apple = headers.provisioning_headers(&config.client_app_name);
-                        device.provision(id, apple)?;
-                        store.save(id, &device.export_state(id)?, headers)?;
-                    }
-                    provisioning::Result::Ok(())
-                };
-                let initialized = (|| -> provisioning::Result<_> {
-                    let (identifier, mut runtime, saved_headers) = match store.load()? {
-                        Some((id, bytes, headers)) => {
-                            (id, Device::restore(&assets, id, &bytes)?, Some(headers))
-                        }
-                        None => {
-                            let mut id = [0; 16];
-                            getrandom::fill(&mut id).map_err(|_| "random source failed")?;
-                            let runtime = Device::new(&assets, id)?;
-                            (id, runtime, None)
-                        }
-                    };
-                    let headers = HeaderIdentity::with_profile(
-                        identifier,
-                        saved_headers,
-                        assets.backend(),
-                        &config,
-                    );
-                    ensure_provisioned(&mut runtime, identifier, &headers)?;
-                    if !runtime.is_machine_provisioned()? || runtime.routing()? == 0 {
-                        return Err("saved device is not provisioned or has no routing".into());
-                    }
-                    Ok((identifier, runtime, headers))
-                })();
-                let (identifier, mut runtime, headers) = match initialized {
-                    Ok(v) => {
-                        let _ = ready.send(Ok(()));
-                        v
-                    }
-                    Err(e) => {
-                        let _ = ready.send(Err(e.to_string()));
-                        return;
-                    }
-                };
-                while let Some(reply) = receiver.blocking_recv() {
-                    if reply.is_closed() {
-                        continue;
-                    }
-                    let result = (|| -> provisioning::Result<_> {
-                        ensure_provisioned(&mut runtime, identifier, &headers)?;
-                        let (mid, otp) = runtime.request_otp()?;
-                        let routing = runtime.routing()?;
-                        if routing == 0 {
-                            return Err("missing routing".into());
-                        }
-                        let value = headers.v1_response(&config, &mid, &otp, routing)?;
-                        // Commit state before publishing the OTP, even if the HTTP client disconnected.
-                        store.save(identifier, &runtime.export_state(identifier)?, &headers)?;
-                        Ok(value)
-                    })();
-                    match result {
-                        Ok(value) => {
-                            let _ = reply.send(Ok(value));
-                        }
-                        Err(e) => {
-                            eprintln!("V1 worker ({}) error: {e}", assets.name());
-                            let _ = reply
-                                .send(Err("V1 generation or persistence failed; restart required"));
-                            // Never continue after state save or emulator failure with uncertain state.
-                            break;
-                        }
-                    }
+                // Publishing the request sender is the worker's startup handshake.
+                if let Err(e) = Self::run(&assets, store, &config, &ready)
+                    && ready.send(Err(e.to_string())).is_err()
+                {
+                    eprintln!("V1 worker ({}) error: {e}", backend.name());
                 }
-            })
-            .map_err(|e| e.to_string())?;
-        match result.recv() {
-            Ok(Ok(())) => Ok(Self { sender, join }),
-            Ok(Err(message)) => {
+            })?;
+        match startup
+            .recv()
+            .unwrap_or_else(|_| Err("V1 worker stopped during startup".into()))
+        {
+            Ok(sender) => Ok(Self { sender, join }),
+            Err(error) => {
                 let _ = join.join();
-                Err(message)
-            }
-            Err(_) => {
-                let _ = join.join();
-                Err("V1 worker stopped during startup".into())
+                Err(error.into())
             }
         }
+    }
+
+    fn run(
+        assets: &Assets,
+        store: Store,
+        config: &RuntimeConfig,
+        ready: &mpsc::SyncSender<Result<V1Sender, String>>,
+    ) -> provisioning::Result<()> {
+        let open = |id, state: Option<&[u8]>| assets.device(id, state, config);
+        let (mut device, saved) = match store.load()? {
+            Some((id, bytes, headers)) => (open(id, Some(&bytes))?, Some(headers)),
+            None => {
+                let mut id = [0; 16];
+                getrandom::fill(&mut id).map_err(|_| "random source failed")?;
+                (open(id, None)?, None)
+            }
+        };
+        let headers = HeaderIdentity::with_profile(device.id, saved, assets.backend(), config);
+        let save = |device: &Device| -> provisioning::Result<()> {
+            Ok(store.save(device.id, &device.export_state()?, &headers)?)
+        };
+        let ensure_provisioned = |device: &mut Device| -> provisioning::Result<()> {
+            if device.is_machine_provisioned()? {
+                return Ok(());
+            }
+            let profile = headers.provisioning_headers(&config.client_app_name);
+            let (exchange, spim) = provisioning::Exchange::start_with_headers(device.id, profile)?;
+            let cpim = device.start(&spim)?;
+            let finish = exchange.finish(&cpim)?;
+            device.finish_native(&finish.ptm, &finish.tk)?;
+            device.set_routing(finish.routing)?;
+            if !device.is_machine_provisioned()? || device.routing()? == 0 {
+                return Err("device provisioning did not complete".into());
+            }
+            save(device)
+        };
+        ensure_provisioned(&mut device)?;
+        if device.routing()? == 0 {
+            return Err("saved device is not provisioned or has no routing".into());
+        }
+        let (sender, mut requests) = tokio::sync::mpsc::channel(4);
+        ready.send(Ok(sender))?;
+        while let Some(reply) = requests.blocking_recv() {
+            if reply.is_closed() {
+                continue;
+            }
+            ensure_provisioned(&mut device)?;
+            let (mid, otp) = device.request_otp()?;
+            let routing = device.routing()?;
+            if routing == 0 {
+                return Err("missing routing".into());
+            }
+            let value = headers.v1_response(config, &mid, &otp, routing)?;
+            // Commit before publishing the OTP, even if the HTTP client disconnected.
+            save(&device)?;
+            let _ = reply.send(value);
+        }
+        Ok(())
     }
 }
 
@@ -383,29 +312,10 @@ impl HeaderIdentity {
     }
 }
 
-pub fn headers(
-    assets: &Assets,
-    identifier: Identifier,
-    bytes: &[u8],
-    fallback: NonZeroU64,
-) -> Reply {
-    let result = (|| -> provisioning::Result<Value> {
-        let mut runtime = Device::restore(assets, identifier.bytes(), bytes)?;
-        let routing = resolve_routing(None, || runtime.routing(), fallback)?;
-        let (mid, otp) = runtime.request_otp()?;
-        Ok(serde_json::to_value(ServerMessage::Headers {
-            otp: &STANDARD.encode(otp),
-            machine_id: &STANDARD.encode(mid),
-            routing: &routing.to_string(),
-        })?)
-    })();
-    result.map_err(|_| "state restoration or OTP generation failed")
-}
-
 fn resolve_routing(
     client_routing: Option<u64>,
-    native_routing: impl FnOnce() -> provisioning::Result<u64>,
     fallback: NonZeroU64,
+    native_routing: impl FnOnce() -> provisioning::Result<u64>,
 ) -> Result<u64, &'static str> {
     match client_routing {
         Some(0) => Err("invalid client routing"),
@@ -417,66 +327,14 @@ fn resolve_routing(
     }
 }
 
-#[derive(Debug)]
-pub struct Context {
-    runtime: Device,
-    identifier: [u8; 16],
-    pending: Option<u32>,
-    fallback: NonZeroU64,
+// Loaded images can be shared. Each active runtime stays on its own worker.
+pub enum Platform<A, M, W> {
+    Android(A),
+    Macos(M),
+    Windows(W),
 }
-impl Context {
-    pub fn new(
-        assets: &Assets,
-        identifier: Identifier,
-        fallback: NonZeroU64,
-    ) -> provisioning::Result<Self> {
-        Ok(Self {
-            runtime: Device::new(assets, identifier.bytes())?,
-            identifier: identifier.bytes(),
-            pending: None,
-            fallback,
-        })
-    }
-}
-impl ProvisioningContext for Context {
-    type Error = Box<dyn std::error::Error + Send + Sync>;
-    fn start(&mut self, spim: &[u8]) -> Result<Vec<u8>, Self::Error> {
-        let (cpim, session) = self.runtime.start(spim)?;
-        self.pending = Some(session);
-        Ok(cpim)
-    }
-    fn finish(
-        &mut self,
-        ptm: &[u8],
-        tk: &[u8],
-        routing: Option<u64>,
-    ) -> Result<Vec<u8>, Self::Error> {
-        let session = self.pending.ok_or("no pending session")?;
-        self.runtime.finish(session, ptm, tk)?;
-        self.pending = None;
-        // Native completion may populate routing; inspect it only after consuming the handle.
-        let routing = resolve_routing(routing, || self.runtime.routing(), self.fallback)?;
-        self.runtime.set_routing(routing)?;
-        self.runtime.export_state(self.identifier)
-    }
-    fn cancel(&mut self) {
-        if let Some(session) = self.pending.take() {
-            let _ = self.runtime.cancel(session);
-        }
-    }
-}
-impl Drop for Context {
-    fn drop(&mut self) {
-        self.cancel();
-    }
-}
-
-#[derive(Debug)]
-pub enum Assets {
-    Macos(adi_macos::Binary),
-    Android(adi_android::Libraries),
-    Windows(adi_windows::Binary),
-}
+pub type Assets = Platform<adi_android::Libraries, adi_macos::Binary, adi_windows::Binary>;
+type Runtime = Platform<adi_android::Runtime, adi_macos::Runtime, adi_windows::Runtime>;
 impl Assets {
     pub const fn backend(&self) -> Backend {
         match self {
@@ -485,132 +343,138 @@ impl Assets {
             Self::Windows(_) => Backend::Windows,
         }
     }
-    pub const fn name(&self) -> &'static str {
-        self.backend().name()
-    }
-}
-#[derive(Debug)]
-enum Device {
-    Macos(adi_macos::Runtime),
-    Android(adi_android::Runtime),
-    Windows(adi_windows::Runtime),
-}
-impl Device {
-    fn new(assets: &Assets, id: [u8; 16]) -> provisioning::Result<Self> {
-        Ok(match assets {
-            Assets::Windows(b) => {
-                let mut r = adi_windows::Runtime::new(b)?;
-                if r.initialize()? < 0 {
+    fn device(
+        &self,
+        id: [u8; 16],
+        state: Option<&[u8]>,
+        config: &RuntimeConfig,
+    ) -> provisioning::Result<Device> {
+        let runtime = match (self, state) {
+            (Assets::Android(binary), state) => Runtime::Android(adi_android::Runtime::new(
+                binary,
+                Identifier::from_bytes(id),
+                state,
+            )?),
+            (Assets::Macos(binary), Some(state)) => {
+                Runtime::Macos(adi_macos::Runtime::restore(binary, id, state)?)
+            }
+            (Assets::Windows(binary), Some(state)) => {
+                Runtime::Windows(adi_windows::Runtime::restore(binary, id, state)?)
+            }
+            (Assets::Macos(binary), None) => {
+                let mut runtime = adi_macos::Runtime::new(binary)?;
+                runtime.boot()?;
+                Runtime::Macos(runtime)
+            }
+            (Assets::Windows(binary), None) => {
+                let mut runtime = adi_windows::Runtime::new(binary)?;
+                if runtime.initialize()? < 0 {
                     return Err("Windows ADI initialization failed".into());
                 }
-                Self::Windows(r)
-            }
-            Assets::Macos(b) => {
-                let mut r = adi_macos::Runtime::new(b)?;
-                r.boot()?;
-                Self::Macos(r)
-            }
-            Assets::Android(b) => Self::Android(adi_android::Runtime::new(
-                b,
-                Identifier::from_bytes(id),
-                None,
-            )?),
-        })
-    }
-    fn restore(assets: &Assets, id: [u8; 16], state: &[u8]) -> provisioning::Result<Self> {
-        Ok(match assets {
-            Assets::Macos(b) => Self::Macos(adi_macos::Runtime::restore(b, id, state)?),
-            Assets::Windows(b) => Self::Windows(adi_windows::Runtime::restore(b, id, state)?),
-            Assets::Android(b) => Self::Android(adi_android::Runtime::new(
-                b,
-                Identifier::from_bytes(id),
-                Some(state),
-            )?),
-        })
-    }
-    fn provision(
-        &mut self,
-        id: [u8; 16],
-        headers: ProvisioningHeaders<'_>,
-    ) -> provisioning::Result<()> {
-        let (exchange, spim) = provisioning::Exchange::start_with_headers(id, headers)?;
-        let (cpim, session) = self.start(&spim)?;
-        let result = (|| -> provisioning::Result<_> {
-            let finish = exchange.finish(&cpim)?;
-            self.finish(session, &finish.ptm, &finish.tk)?;
-            Ok(finish.routing)
-        })();
-        let routing = match result {
-            Ok(r) => r,
-            Err(e) => {
-                let _ = self.cancel(session);
-                return Err(e);
+                Runtime::Windows(runtime)
             }
         };
-        self.set_routing(routing)?;
-        if !self.is_machine_provisioned()? || self.routing()? == 0 {
-            return Err("device provisioning did not complete".into());
+        Ok(Device {
+            runtime,
+            id,
+            v3_fallback: config.backend(self.backend()).v3_fallback,
+            pending: None,
+        })
+    }
+}
+pub struct Device {
+    runtime: Runtime,
+    v3_fallback: NonZeroU64,
+    id: [u8; 16],
+    pending: Option<u32>,
+}
+// Both V1 exchange failures and abandoned V3 sessions must release their native handle.
+impl Drop for Device {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+type DeviceError = Box<dyn std::error::Error + Send + Sync>;
+
+// Only the macOS daemon takes a DSID on machine calls. Session calls use the same arguments.
+macro_rules! native {
+    ($device:expr, $method:ident($($arg:expr),*) $(, macos: $dsid:expr)?) => {
+        match &mut $device.runtime {
+            Runtime::Macos(r) => r.$method($($dsid,)? $($arg),*).map_err(DeviceError::from),
+            Runtime::Android(r) => r.$method($($arg),*).map_err(DeviceError::from),
+            Runtime::Windows(r) => r.$method($($arg),*).map_err(DeviceError::from),
         }
-        Ok(())
+    };
+}
+
+impl Device {
+    pub fn v3_headers(mut self) -> provisioning::Result<Value> {
+        let routing = resolve_routing(None, self.v3_fallback, || self.routing())?;
+        let (mid, otp) = self.request_otp()?;
+        Ok(serde_json::to_value(ServerMessage::Headers {
+            otp: &STANDARD.encode(otp),
+            machine_id: &STANDARD.encode(mid),
+            routing: &routing.to_string(),
+        })?)
     }
     fn is_machine_provisioned(&mut self) -> provisioning::Result<bool> {
-        Ok(match self {
-            Self::Macos(r) => r.is_machine_provisioned(DSID)?,
-            Self::Android(r) => r.is_machine_provisioned()?,
-            Self::Windows(r) => r.is_provisioned()?,
+        Ok(match &mut self.runtime {
+            Runtime::Macos(r) => r.is_machine_provisioned(DSID)?,
+            Runtime::Android(r) => r.is_machine_provisioned()?,
+            Runtime::Windows(r) => r.is_provisioned()?,
         })
     }
     fn routing(&mut self) -> provisioning::Result<u64> {
-        Ok(match self {
-            Self::Macos(r) => r.routing(DSID)?,
-            Self::Android(r) => r.routing()?,
-            Self::Windows(r) => r.routing()?,
-        })
+        native!(self, routing(), macos: DSID)
     }
-    fn set_routing(&mut self, n: u64) -> provisioning::Result<()> {
-        match self {
-            Self::Macos(r) => r.set_routing(DSID, n)?,
-            Self::Android(r) => r.set_routing(n)?,
-            Self::Windows(r) => r.set_routing(n)?,
-        };
+    fn set_routing(&mut self, routing: u64) -> provisioning::Result<()> {
+        native!(self, set_routing(routing), macos: DSID)
+    }
+    fn finish_native(&mut self, ptm: &[u8], tk: &[u8]) -> provisioning::Result<()> {
+        let session = self.pending.ok_or("no pending session")?;
+        native!(self, finish_provisioning(session, ptm, tk))?;
+        self.pending = None;
         Ok(())
     }
-    fn start(&mut self, spim: &[u8]) -> provisioning::Result<(Vec<u8>, u32)> {
-        Ok(match self {
-            Self::Macos(r) => r.start_provisioning(DSID, spim)?,
-            Self::Android(r) => r.start_provisioning(spim)?,
-            Self::Windows(r) => r.start_provisioning(spim)?,
-        })
-    }
-    fn finish(&mut self, s: u32, p: &[u8], t: &[u8]) -> provisioning::Result<()> {
-        match self {
-            Self::Macos(r) => r.finish_provisioning(s, p, t)?,
-            Self::Android(r) => r.finish_provisioning(s, p, t)?,
-            Self::Windows(r) => r.finish_provisioning(s, p, t)?,
+    fn try_cancel(&mut self) -> provisioning::Result<()> {
+        let Some(session) = self.pending.take() else {
+            return Ok(());
         };
-        Ok(())
-    }
-    fn cancel(&mut self, s: u32) -> provisioning::Result<()> {
-        match self {
-            Self::Macos(r) => r.cancel_provisioning(s)?,
-            Self::Android(r) => r.cancel_provisioning(s)?,
-            Self::Windows(r) => r.cancel_provisioning(s)?,
-        };
-        Ok(())
+        native!(self, cancel_provisioning(session))
     }
     fn request_otp(&mut self) -> provisioning::Result<(Vec<u8>, Vec<u8>)> {
-        Ok(match self {
-            Self::Macos(r) => r.request_otp(DSID)?,
-            Self::Android(r) => r.request_otp()?,
-            Self::Windows(r) => r.request_otp()?,
+        native!(self, request_otp(), macos: DSID)
+    }
+    fn export_state(&self) -> provisioning::Result<Vec<u8>> {
+        Ok(match &self.runtime {
+            Runtime::Macos(r) => r.export_state(self.id)?,
+            Runtime::Android(r) => r.export_state()?,
+            Runtime::Windows(r) => r.export_state(self.id)?,
         })
     }
-    fn export_state(&self, id: [u8; 16]) -> provisioning::Result<Vec<u8>> {
-        Ok(match self {
-            Self::Macos(r) => r.export_state(id)?,
-            Self::Android(r) => r.export_state()?,
-            Self::Windows(r) => r.export_state(id)?,
-        })
+}
+
+impl ProvisioningContext for Device {
+    type Error = DeviceError;
+    fn start(&mut self, spim: &[u8]) -> provisioning::Result<Vec<u8>> {
+        let (cpim, session) = native!(self, start_provisioning(spim), macos: DSID)?;
+        self.pending = Some(session);
+        Ok(cpim)
+    }
+    fn finish(
+        &mut self,
+        ptm: &[u8],
+        tk: &[u8],
+        routing: Option<u64>,
+    ) -> provisioning::Result<Vec<u8>> {
+        self.finish_native(ptm, tk)?;
+        // Native completion may populate routing; inspect it only after consuming the handle.
+        let routing = resolve_routing(routing, self.v3_fallback, || self.routing())?;
+        self.set_routing(routing)?;
+        self.export_state()
+    }
+    fn cancel(&mut self) {
+        let _ = self.try_cancel();
     }
 }
 
@@ -619,8 +483,8 @@ mod tests {
     #[cfg(unix)]
     use super::Store;
     use super::{
-        Assets, Backend, Device, HeaderIdentity, Identifier, Registry, RuntimeConfig, provisioning,
-        resolve_routing, v1_state_dir,
+        Assets, Backend, HeaderIdentity, Identifier, ProvisioningContext, Registry, RuntimeConfig,
+        provisioning, resolve_routing, v1_state_dir,
     };
     use crate::live_tests::{android_assets, macos_assets, windows_assets};
 
@@ -628,19 +492,19 @@ mod tests {
     fn finish_routing_prefers_client_then_native_then_backend_fallback() {
         let defaults = RuntimeConfig::from_pairs([]).unwrap();
         assert_eq!(
-            resolve_routing(None, || Ok(0), defaults.backend(Backend::Macos).v3_fallback),
+            resolve_routing(None, defaults.backend(Backend::Macos).v3_fallback, || Ok(0)),
             Ok(50_660_608)
         );
         let config = RuntimeConfig::from_pairs([("ANISETTE_MACOS_V3_ROUTING", "17")]).unwrap();
         let fallback = config.backend(Backend::Macos).v3_fallback;
         assert_eq!(
-            resolve_routing(Some(99), || panic!("client supplied routing"), fallback),
+            resolve_routing(Some(99), fallback, || panic!("client supplied routing")),
             Ok(99)
         );
-        assert!(resolve_routing(Some(0), || Ok(42), fallback).is_err());
-        assert_eq!(resolve_routing(None, || Ok(42), fallback), Ok(42));
-        assert_eq!(resolve_routing(None, || Ok(0), fallback), Ok(17));
-        assert!(resolve_routing(None, || Err("ADI failed".into()), fallback).is_err());
+        assert!(resolve_routing(Some(0), fallback, || Ok(42)).is_err());
+        assert_eq!(resolve_routing(None, fallback, || Ok(42)), Ok(42));
+        assert_eq!(resolve_routing(None, fallback, || Ok(0)), Ok(17));
+        assert!(resolve_routing(None, fallback, || Err("ADI failed".into())).is_err());
     }
 
     #[tokio::test]
@@ -662,9 +526,8 @@ mod tests {
         let registry = std::sync::Arc::new(Registry::new(Backend::Windows, root.path(), config));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
-        let (stop, stopping) = tokio::sync::watch::channel(false);
-        let app = crate::http::App::new(registry.clone(), stopping);
-        let server = tokio::spawn(crate::http::serve(listener, app, stop.clone()));
+        let (stop, stopping) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(crate::http::accept(listener, registry.clone(), stopping));
         let client = reqwest::Client::builder().no_proxy().build()?;
         let check =
             async |backend, query: &str, info: &str, agent: &str| -> provisioning::Result<()> {
@@ -696,7 +559,7 @@ mod tests {
                 assert_eq!(v1["X-Apple-Locale"], "fr_FR");
                 assert_eq!(v1["X-Apple-Client-App-Name"], "Example");
                 assert!(registry.existing_v1_sender(backend).is_none());
-                assert!(registry.assets[backend.index()].lock().unwrap().is_none());
+                assert!(registry.assets[backend as usize].get().is_none());
                 Ok(())
             };
         check(Backend::Windows, "", "<PC>", "Windows/1").await?;
@@ -704,8 +567,8 @@ mod tests {
         check(Backend::Android, "?backend=android", "<Phone>", "Android/3").await?;
         check(Backend::Windows, "?backend=windows", "<PC>", "Windows/1").await?;
         assert!(root.path().read_dir()?.next().is_none());
-        stop.send(true)?;
-        server.await??;
+        stop.send(()).unwrap();
+        server.await?;
         Ok(())
     }
 
@@ -793,12 +656,13 @@ mod tests {
         let assets = macos_assets();
         let mut id = [0; 16];
         getrandom::fill(&mut id).unwrap();
-        let mut device = Device::new(&assets, id).unwrap();
+        let config = RuntimeConfig::from_pairs([]).unwrap();
+        let mut device = assets.device(id, None, &config).unwrap();
         let (exchange, spim) =
             provisioning::Exchange::start(id, assets.backend().compiled_profile()).unwrap();
-        let (cpim, handle) = device.start(&spim).unwrap();
+        let cpim = device.start(&spim).unwrap();
         let finish = exchange.finish(&cpim).unwrap();
-        device.finish(handle, &finish.ptm, &finish.tk).unwrap();
+        device.finish_native(&finish.ptm, &finish.tk).unwrap();
         assert!(device.is_machine_provisioned().unwrap());
         assert_eq!(device.routing().unwrap(), 0);
         device.set_routing(finish.routing).unwrap();
@@ -807,18 +671,19 @@ mod tests {
     #[test]
     #[ignore = "requires all three ANISETTE binary paths, Apple network and permitted Unicorn JIT"]
     fn live_cancel_releases_each_real_backend() {
+        let config = RuntimeConfig::from_pairs([]).unwrap();
         let check_cancel = |assets: &Assets| {
             let mut id = [0; 16];
             getrandom::fill(&mut id).unwrap();
-            let mut device = Device::new(assets, id).unwrap();
+            let mut device = assets.device(id, None, &config).unwrap();
             let (_, spim) =
                 provisioning::Exchange::start(id, assets.backend().compiled_profile()).unwrap();
-            let (_, handle) = device.start(&spim).unwrap();
-            device.cancel(handle).unwrap();
+            device.start(&spim).unwrap();
+            device.try_cancel().unwrap();
             assert!(!device.is_machine_provisioned().unwrap());
             // Reuse the same VM to detect stale native handles after cancellation.
-            let (_, handle) = device.start(&spim).unwrap();
-            device.cancel(handle).unwrap();
+            device.start(&spim).unwrap();
+            device.try_cancel().unwrap();
             assert!(!device.is_machine_provisioned().unwrap());
         };
         check_cancel(&android_assets());

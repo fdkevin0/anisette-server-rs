@@ -12,6 +12,7 @@ workspace = true
 
 [dependencies]
 clap.workspace = true
+once_cell = "1"
 anisette = { path = "../anisette" }
 adi-macos = { path = "../adi-macos" }
 adi-android = { path = "../adi-android" }
@@ -19,8 +20,8 @@ adi-windows = { path = "../adi-windows" }
 hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util = "0.1"
-tokio-tungstenite = "0.30"
-futures-util = "0.3"
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
+futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "signal", "time"] }
 base64.workspace = true
 serde.workspace = true
@@ -30,4 +31,5 @@ tempfile.workspace = true
 libc = "0.2"
 
 [dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
 reqwest = { workspace = true, features = ["json"] }
