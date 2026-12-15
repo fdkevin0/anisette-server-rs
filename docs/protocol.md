@@ -40,7 +40,6 @@ The profile matches `/v3/client_info`. [Static header settings](operations.md#ru
 
 ## Error responses
 
-- `GET /`: Returns HTTP `503 Service Unavailable` if the selected V1 worker cannot provision or serve the identity. Upstream diagnostics stay in the server log.
 - `POST /v3/get_headers`: Input validation and backend errors return HTTP `200 OK` with `{"result":"GetHeadersError","message":"..."}` to match the reference V3 contract.
 - `WS /v3/provisioning_session`: Sends `InvalidIdentifier`, `Timeout`, `StartProvisioningError`, or `EndProvisioningError` (with `message` on start/end errors) and closes the WebSocket.
 

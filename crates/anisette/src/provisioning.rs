@@ -5,7 +5,7 @@ use crate::protocol::{
 use base64::{Engine, engine::general_purpose::STANDARD};
 use plist::{Dictionary, Value};
 use reqwest::{
-    Certificate, StatusCode,
+    Certificate,
     blocking::{Client, RequestBuilder},
     header::{HeaderMap, HeaderName, HeaderValue},
     redirect,
@@ -19,8 +19,9 @@ use std::{
 };
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 const MAX_FIELD_BYTES: usize = 65536;
-static APPLE_ROOT_CA: LazyLock<Certificate> = LazyLock::new(|| {
-    Certificate::from_pem(include_bytes!("../apple-root-ca.pem")).expect("valid Apple Root CA PEM")
+static APPLE_ROOTS: LazyLock<Vec<Certificate>> = LazyLock::new(|| {
+    Certificate::from_pem_bundle(include_bytes!("../apple-root-ca.pem"))
+        .expect("valid Apple root CA bundle")
 });
 fn field<'a>(v: &'a Value, key: &str) -> Result<&'a Value> {
     v.as_dictionary()
@@ -44,25 +45,12 @@ fn response(request: RequestBuilder, stage: &str) -> Result<Value> {
         };
         format!("Apple {stage} {kind}: {}", error.without_url())
     })?;
-    read_response(response.status(), response, stage)
-}
-fn read_response(status: StatusCode, body: impl Read, stage: &str) -> Result<Value> {
-    let plist = read_plist(body, stage);
-    if status.is_success() {
-        return plist;
+    if !response.status().is_success() {
+        return Err(format!("Apple {stage} returned HTTP {}", response.status()).into());
     }
-    let mut message = format!("Apple {stage} returned HTTP {status}");
-    // Apple's error text may contain private data. Only report the numeric code.
-    if let Ok(value) = plist
-        && let Ok((_, code)) = provisioning_response(&value)
-    {
-        message.push_str(&format!(" (ec={code})"));
-    }
-    Err(message.into())
-}
-fn read_plist(body: impl Read, stage: &str) -> Result<Value> {
     let mut bytes = Vec::new();
-    body.take(MAX_RESPONSE as u64 + 1)
+    response
+        .take(MAX_RESPONSE as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(|error| format!("Apple {stage} response read failed: {error}"))?;
     if bytes.len() > MAX_RESPONSE {
@@ -71,18 +59,10 @@ fn read_plist(body: impl Read, stage: &str) -> Result<Value> {
     Value::from_reader(Cursor::new(bytes))
         .map_err(|error| format!("Apple {stage} invalid plist: {error}").into())
 }
-fn provisioning_response(value: &Value) -> Result<(&Value, i64)> {
-    let response = field(value, "Response")?;
-    let status = field(response, "Status")?;
-    let code = field(status, "ec")?
-        .as_signed_integer()
-        .ok_or("invalid provisioning status")?;
-    Ok((response, code))
-}
 fn endpoint(value: &Value, key: &str) -> Result<url::Url> {
     let url = url::Url::parse(string(value, key)?)?;
     if url.scheme() != "https"
-        || url.host_str() != Some("gsa.apple.com")
+        || !matches!(url.host_str(), Some("gsa.apple.com" | "gsd.apple.com"))
         || url.port_or_known_default() != Some(443)
         || !url.username().is_empty()
         || url.password().is_some()
@@ -105,9 +85,10 @@ fn post(client: &Client, url: url::Url, request: Dictionary, stage: &str) -> Res
             .body(bytes),
         stage,
     )?;
-    let (response, code) = provisioning_response(&value)?;
-    if code != 0 {
-        return Err(format!("Apple {stage} device provisioning rejected (ec={code})").into());
+    let response = field(&value, "Response")?;
+    let status = field(response, "Status")?;
+    if field(status, "ec")?.as_signed_integer() != Some(0) {
+        return Err(format!("Apple {stage} device provisioning rejected").into());
     }
     Ok(response.clone())
 }
@@ -219,9 +200,9 @@ impl Exchange {
         identifier: [u8; 16],
         headers: ProvisioningHeaders<'_>,
     ) -> Result<(Self, Vec<u8>)> {
-        // Apple's provisioning root is absent from common Linux trust stores.
+        // Apple's provisioning roots are absent from common Linux trust stores.
         let client = Client::builder()
-            .tls_certs_merge([APPLE_ROOT_CA.clone()])
+            .tls_certs_merge(APPLE_ROOTS.iter().cloned())
             .default_headers(headers.for_device(identifier)?)
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(20))
@@ -278,29 +259,7 @@ impl Exchange {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        ClientInfo, Dictionary, ProvisioningHeaders, StatusCode, Value, endpoint, read_response,
-    };
-
-    #[test]
-    fn rejected_provisioning_reports_only_http_status_and_numeric_code() {
-        let body = br#"<plist version="1.0"><dict><key>Response</key><dict><key>Status</key><dict>
-            <key>ec</key><integer>-29003</integer><key>em</key><string>private</string>
-        </dict></dict></dict></plist>"#;
-        let rejection = |body: &[u8]| {
-            read_response(StatusCode::UNAUTHORIZED, body, "finish provisioning")
-                .unwrap_err()
-                .to_string()
-        };
-        assert_eq!(
-            rejection(body),
-            "Apple finish provisioning returned HTTP 401 Unauthorized (ec=-29003)"
-        );
-        assert_eq!(
-            rejection(b"<html>private</html>"),
-            "Apple finish provisioning returned HTTP 401 Unauthorized"
-        );
-    }
+    use super::{ClientInfo, Dictionary, ProvisioningHeaders, Value, endpoint};
 
     #[test]
     fn apple_exchange_uses_selected_headers_and_derives_device_fields() {
@@ -328,23 +287,21 @@ mod tests {
         assert!(headers.values().all(|value| value.is_sensitive()));
     }
     #[test]
-    fn lookup_cannot_redirect_provisioning_to_untrusted_endpoints() {
-        for url in [
-            "http://gsa.apple.com/x",
-            "https://example.com/x",
-            "https://gsa.apple.com.evil.test/x",
-            "https://user@gsa.apple.com/x",
-            "https://gsa.apple.com:444/x",
-            "file:///etc/passwd",
-        ] {
+    fn lookup_only_accepts_trusted_provisioning_endpoints() {
+        let parse = |url: &str| {
             let value =
                 Value::Dictionary(Dictionary::from_iter([("url", Value::String(url.into()))]));
-            assert!(endpoint(&value, "url").is_err());
-        }
-        let value = Value::Dictionary(Dictionary::from_iter([(
-            "url",
-            Value::String("https://gsa.apple.com/x".into()),
-        )]));
-        assert!(endpoint(&value, "url").is_ok());
+            endpoint(&value, "url")
+        };
+        assert!(parse("https://gsa.apple.com/x").is_ok());
+        assert!(parse("https://gsd.apple.com/x").is_ok());
+        assert!(parse("http://gsa.apple.com/x").is_err());
+        assert!(parse("https://example.com/x").is_err());
+        assert!(parse("https://other.apple.com/x").is_err());
+        assert!(parse("https://gsa.apple.com.evil.test/x").is_err());
+        assert!(parse("https://gsd.apple.com.evil.test/x").is_err());
+        assert!(parse("https://user@gsa.apple.com/x").is_err());
+        assert!(parse("https://gsa.apple.com:444/x").is_err());
+        assert!(parse("file:///etc/passwd").is_err());
     }
 }

@@ -13,7 +13,6 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     getrandom::fill(&mut id).map_err(|_| "random source failed")?;
     let identifier = Identifier::from_bytes(id);
     let mut runtime = Runtime::new(&libraries, identifier.clone(), None)?;
-    // Android ADI uses the Windows HTTP profile.
     let (exchange, spim) = Exchange::start(
         id,
         ClientInfo {

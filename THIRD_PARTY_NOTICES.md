@@ -20,6 +20,6 @@ Repository source code is licensed under `GPL-2.0-only` (see [LICENSE](LICENSE))
 
 - V1 and V3 HTTP/WebSocket semantics follow [Dadoum/anisette-v3-server](https://github.com/Dadoum/anisette-v3-server/tree/684895737aaf1a1c4586fcd5b67509ffd500a36c) (`source/app.d`, protocol reference only; no code imported) and [SideStore/apple-private-apis](https://github.com/SideStore/apple-private-apis/tree/03beb1aa42991ccdad6214dee77e72282bef461f) (`omnisette/src/remote_anisette_v3.rs`, MPL-2.0, protocol reference only).
 
-## Apple public root certificate
+## Apple public root certificates
 
-- `crates/anisette/apple-root-ca.pem` is the public Apple Inc. Root CA certificate from [Apple PKI](https://www.apple.com/certificateauthority/) used for TLS verification of `https://gsa.apple.com`.
+- `crates/anisette/apple-root-ca.pem` bundles Apple Root CA and Apple Root CA - G3 from [Apple PKI](https://www.apple.com/certificateauthority/) for provisioning TLS verification. See [sources and fingerprints](docs/upstream.md#platform-and-tls-references).

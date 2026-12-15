@@ -171,26 +171,6 @@ fn standard_v3_end(finish: &FinishData) -> Value {
 }
 
 #[test]
-#[ignore = "requires ANISETTE_ANDROID_LIBS and permitted Unicorn JIT"]
-fn live_android_v3_starts_without_a_v1_identity() {
-    let root = tempfile::tempdir().unwrap();
-    let directory = root.path().join("device");
-    let server = Server::start(
-        android_assets(),
-        &directory,
-        RuntimeConfig::from_pairs([]).unwrap(),
-    );
-    assert_eq!(
-        server.get("/v3/client_info")["client_info"],
-        adi_android::CLIENT_INFO
-    );
-    let mut ws = socket(&server);
-    send(&mut ws, json!({"identifier": STANDARD.encode([1; 16])}));
-    assert_eq!(read(&mut ws)["result"], "GiveStartProvisioningData");
-    assert!(!directory.join("identity.json").exists());
-}
-
-#[test]
 #[ignore = "requires ANISETTE_ANDROID_LIBS, Apple network and permitted Unicorn JIT"]
 fn live_android_http_restart_and_standard_v3() {
     run_live(&android_assets(), "17106176");

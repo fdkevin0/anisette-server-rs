@@ -66,7 +66,6 @@ impl Backend {
                 client_info: adi_macos::provisioning::CLIENT_INFO,
                 user_agent: adi_macos::provisioning::USER_AGENT,
             },
-            // Android uses the Windows akd HTTP profile; its ADI binary remains Android.
             Self::Android => ClientInfo {
                 client_info: adi_android::CLIENT_INFO,
                 user_agent: adi_android::USER_AGENT,
@@ -237,16 +236,18 @@ impl V1Worker {
         let join = thread::Builder::new()
             .name(format!("adi-v1-{}", assets.name()))
             .spawn(move || {
+                let ensure_provisioned = |device: &mut Device, id, headers: &HeaderIdentity| {
+                    if !device.is_machine_provisioned()? {
+                        let apple = headers.provisioning_headers(&config.client_app_name);
+                        device.provision(id, apple)?;
+                        store.save(id, &device.export_state(id)?, headers)?;
+                    }
+                    provisioning::Result::Ok(())
+                };
                 let initialized = (|| -> provisioning::Result<_> {
-                    let (identifier, runtime, saved_headers) = match store.load()? {
+                    let (identifier, mut runtime, saved_headers) = match store.load()? {
                         Some((id, bytes, headers)) => {
-                            let mut runtime = Device::restore(&assets, id, &bytes)?;
-                            if !runtime.is_machine_provisioned()? || runtime.routing()? == 0 {
-                                return Err(
-                                    "saved device is not provisioned or has no routing".into()
-                                );
-                            }
-                            (id, runtime, Some(headers))
+                            (id, Device::restore(&assets, id, &bytes)?, Some(headers))
                         }
                         None => {
                             let mut id = [0; 16];
@@ -261,6 +262,10 @@ impl V1Worker {
                         assets.backend(),
                         &config,
                     );
+                    ensure_provisioned(&mut runtime, identifier, &headers)?;
+                    if !runtime.is_machine_provisioned()? || runtime.routing()? == 0 {
+                        return Err("saved device is not provisioned or has no routing".into());
+                    }
                     Ok((identifier, runtime, headers))
                 })();
                 let (identifier, mut runtime, headers) = match initialized {
@@ -278,12 +283,7 @@ impl V1Worker {
                         continue;
                     }
                     let result = (|| -> provisioning::Result<_> {
-                        // Only V1 needs a server identity. V3 clients bring their own.
-                        if !runtime.is_machine_provisioned()? {
-                            let apple = headers.provisioning_headers(&config.client_app_name);
-                            runtime.provision(identifier, apple)?;
-                            store.save(identifier, &runtime.export_state(identifier)?, &headers)?;
-                        }
+                        ensure_provisioned(&mut runtime, identifier, &headers)?;
                         let (mid, otp) = runtime.request_otp()?;
                         let routing = runtime.routing()?;
                         if routing == 0 {
