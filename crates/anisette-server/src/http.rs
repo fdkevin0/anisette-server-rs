@@ -122,10 +122,7 @@ fn empty(status: StatusCode) -> Response {
     response
 }
 fn json(value: Value) -> Response {
-    json_bytes(Bytes::from(value.to_string()))
-}
-fn json_bytes(body: Bytes) -> Response {
-    let mut response = Response::new(Full::new(body));
+    let mut response = Response::new(Full::new(Bytes::from(value.to_string())));
     response.headers_mut().insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/json"),
@@ -200,7 +197,10 @@ async fn route(app: App, request: Request<Incoming>) -> Response {
     };
     match request.uri().path() {
         "/" => v1(&app, backend).await,
-        "/v3/client_info" => json_bytes(app.registry.config.backend(backend).profile_json()),
+        "/v3/client_info" => {
+            let profile = app.registry.config.backend(backend).profile();
+            json(serde_json::to_value(profile).expect("ClientInfo serializes"))
+        }
         "/v3/get_headers" => {
             let collected = tokio::time::timeout(
                 CLIENT_WAIT,
@@ -282,12 +282,8 @@ async fn headers(app: App, backend: Backend, bytes: &[u8]) -> Response {
             .registry
             .assets(backend)
             .map_err(|_| "requested backend unavailable")?;
-        backend::headers(
-            &assets,
-            identifier,
-            &state,
-            app.registry.config.backend(backend).v3_fallback,
-        )
+        let fallback = app.registry.config.backend(backend).v3_fallback;
+        backend::headers(&assets, identifier, &state, fallback)
     });
     match tokio::time::timeout(EXECUTION_WAIT, task).await {
         Ok(Ok(Ok(value))) => json(value),

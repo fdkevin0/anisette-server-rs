@@ -5,7 +5,6 @@ use anisette::{
     },
     provisioning::{DEFAULT_CLIENT_APP_NAME, DEFAULT_SERIAL},
 };
-use hyper::body::Bytes;
 use std::{ffi::OsString, num::NonZeroU64};
 
 /// One startup snapshot, shared by every request and V1 worker.
@@ -24,15 +23,10 @@ pub struct RuntimeConfig {
 pub struct BackendConfig {
     client_info: String,
     user_agent: String,
-    profile_json: Bytes,
     pub v3_fallback: NonZeroU64,
 }
 
 impl BackendConfig {
-    pub fn profile_json(&self) -> Bytes {
-        self.profile_json.clone()
-    }
-
     pub fn profile(&self) -> ClientInfo<'_> {
         ClientInfo {
             client_info: &self.client_info,
@@ -55,16 +49,14 @@ impl RuntimeConfig {
     fn from_lookup(lookup: impl Fn(&str) -> Option<OsString>) -> Result<Self, String> {
         let value = |name: &str| {
             lookup(name)
-                .map(|s| {
-                    s.into_string()
-                        .map_err(|_| format!("{name} must be valid ASCII"))
-                })
+                .map(OsString::into_string)
                 .transpose()
+                .map_err(|_| format!("{name} must be valid ASCII"))
         };
         let optional_header = |name: &str, limit| {
             let header = value(name)?;
             if header
-                .as_deref()
+                .as_ref()
                 .is_some_and(|s| !valid_header_value(s, limit))
             {
                 return Err(format!(
@@ -73,8 +65,8 @@ impl RuntimeConfig {
             }
             Ok(header)
         };
-        let header = |name: &str, default: &str, limit| {
-            optional_header(name, limit).map(|s| s.unwrap_or_else(|| default.to_owned()))
+        let header = |name: &str, default: &str| {
+            optional_header(name, MAX_HEADER_BYTES).map(|s| s.unwrap_or_else(|| default.to_owned()))
         };
         let backend_config = |backend: Backend| -> Result<BackendConfig, String> {
             let prefix = format!("ANISETTE_{}", backend.name().to_ascii_uppercase());
@@ -85,26 +77,9 @@ impl RuntimeConfig {
                     .ok_or_else(|| format!("{routing_name} must be a positive decimal u64"))?,
                 None => backend.compiled_v3_fallback(),
             };
-            let client_info = header(
-                &format!("{prefix}_CLIENT_INFO"),
-                profile.client_info,
-                MAX_HEADER_BYTES,
-            )?;
-            let user_agent = header(
-                &format!("{prefix}_USER_AGENT"),
-                profile.user_agent,
-                MAX_HEADER_BYTES,
-            )?;
-            let profile_json = serde_json::to_vec(&ClientInfo {
-                client_info: &client_info,
-                user_agent: &user_agent,
-            })
-            .expect("ClientInfo serializes")
-            .into();
             Ok(BackendConfig {
-                client_info,
-                user_agent,
-                profile_json,
+                client_info: header(&format!("{prefix}_CLIENT_INFO"), profile.client_info)?,
+                user_agent: header(&format!("{prefix}_USER_AGENT"), profile.user_agent)?,
                 v3_fallback,
             })
         };
@@ -113,13 +88,9 @@ impl RuntimeConfig {
             macos: backend_config(Backend::Macos)?,
             windows: backend_config(Backend::Windows)?,
             serial_override: optional_header("ANISETTE_SERIAL_NUMBER", MAX_SERIAL_BYTES)?,
-            timezone: header("ANISETTE_TIMEZONE", "UTC", MAX_HEADER_BYTES)?,
-            locale: header("ANISETTE_LOCALE", "en_US", MAX_HEADER_BYTES)?,
-            client_app_name: header(
-                "ANISETTE_CLIENT_APP_NAME",
-                DEFAULT_CLIENT_APP_NAME,
-                MAX_HEADER_BYTES,
-            )?,
+            timezone: header("ANISETTE_TIMEZONE", "UTC")?,
+            locale: header("ANISETTE_LOCALE", "en_US")?,
+            client_app_name: header("ANISETTE_CLIENT_APP_NAME", DEFAULT_CLIENT_APP_NAME)?,
         })
     }
 
@@ -142,7 +113,6 @@ impl RuntimeConfig {
 #[cfg(test)]
 mod tests {
     use super::{Backend, RuntimeConfig};
-    use serde_json::{Value, json};
 
     #[test]
     fn unset_preserves_compiled_defaults() {
@@ -169,12 +139,10 @@ mod tests {
     }
 
     #[test]
-    fn backend_overrides_are_independent_and_preserve_quoted_client_info() {
-        let quoted = r#"<Example "Quoted"> \path"#;
+    fn backend_overrides_are_independent() {
         let config = RuntimeConfig::from_pairs([
             ("ANISETTE_ANDROID_CLIENT_INFO", "<Android>"),
             ("ANISETTE_ANDROID_V3_ROUTING", "1"),
-            ("ANISETTE_MACOS_CLIENT_INFO", quoted),
             ("ANISETTE_WINDOWS_USER_AGENT", "Windows/1"),
             ("ANISETTE_WINDOWS_V3_ROUTING", "18446744073709551615"),
         ])
@@ -188,8 +156,8 @@ mod tests {
         assert_eq!(android.v3_fallback.get(), 1);
         assert_eq!(macos.v3_fallback.get(), 50_660_608);
         assert_eq!(
-            serde_json::from_slice::<Value>(&macos.profile_json()).unwrap(),
-            json!({"client_info": quoted, "user_agent": adi_macos::provisioning::USER_AGENT})
+            macos.profile().user_agent,
+            adi_macos::provisioning::USER_AGENT
         );
         assert_eq!(windows.profile().client_info, adi_windows::CLIENT_INFO);
         assert_eq!(windows.profile().user_agent, "Windows/1");

@@ -43,44 +43,7 @@ docker run --rm -p 127.0.0.1:6969:6969 \
   ghcr.io/fdkevin0/anisette-server-rs:latest --backend macos
 ```
 
-All three backends support V1 (`GET /`). Non-default V1 backends initialize on their first V1 request and store their state under `/data/<backend>/identity.json`. For V3 clients that append paths to a queryless base URL, select the backend with `--backend`. Android and Windows support standard V3 finish messages. macOS also accepts them using an experimental routing fallback. See [Compatibility](docs/compatibility.md).
-
-## Runtime configuration
-
-Omit any profile setting to use its compiled default. The server validates all three profiles at startup, including backends selected later via `?backend=`. A backend's client info and user agent apply to V1 headers, `/v3/client_info`, and the server's Apple provisioning requests.
-
-| Backend | Client info variable | User agent variable | V3 fallback variable and default |
-| --- | --- | --- | --- |
-| Android | `ANISETTE_ANDROID_CLIENT_INFO` | `ANISETTE_ANDROID_USER_AGENT` | `ANISETTE_ANDROID_V3_ROUTING` = `17106176` |
-| macOS | `ANISETTE_MACOS_CLIENT_INFO` | `ANISETTE_MACOS_USER_AGENT` | `ANISETTE_MACOS_V3_ROUTING` = `50660608` (experimental) |
-| Windows | `ANISETTE_WINDOWS_CLIENT_INFO` | `ANISETTE_WINDOWS_USER_AGENT` | `ANISETTE_WINDOWS_V3_ROUTING` = `84215040` |
-
-The common V1 defaults are `ANISETTE_SERIAL_NUMBER=0` for a new identity, `ANISETTE_TIMEZONE=UTC`, `ANISETTE_LOCALE=en_US`, and `ANISETTE_CLIENT_APP_NAME=Setup`. A restored V1 identity keeps its saved serial unless you set `ANISETTE_SERIAL_NUMBER` explicitly. Serial and app name also apply to Apple provisioning requests. The compiled macOS client info uses `Mac OS X`. Exact profile strings and input limits are in the [runtime configuration reference](docs/operations.md#runtime-profile-and-header-reference).
-
-V3 uses routing supplied by the client first, then non-zero native ADI routing, then the configured fallback, then the compiled fallback. An existing V3 identity can retain its saved routing. To test a different fallback, a client may need a new provisioning session.
-
-### Docker Compose
-
-This `compose.yaml` uses the macOS volume from the example above. Keep a separate volume for each default backend because device identities are backend-specific.
-
-```yaml
-services:
-  anisette:
-    image: ghcr.io/fdkevin0/anisette-server-rs:latest
-    command: ["--backend", "macos"]
-    ports:
-      - "127.0.0.1:6969:6969"
-    volumes:
-      - device:/data
-    environment:
-      ANISETTE_LOCALE: "en_US"
-      ANISETTE_TIMEZONE: "UTC"
-volumes:
-  device:
-    name: anisette-macos-data
-```
-
-Run `docker compose up -d` after editing the environment. Compose recreates the container with the new values and reuses the image and named volume.
+All three backends support V1 and accept standard V3 finish messages. The macOS V3 routing fallback is experimental. For clients that append paths to a queryless base URL, choose the default with `--backend`. See [Compatibility](docs/compatibility.md) and the [runtime settings and Compose example](docs/operations.md#runtime-profile-and-header-reference).
 
 ## API endpoints
 

@@ -82,10 +82,6 @@ fn begin(s: &mut Session<Fake>, calls: &Rc<RefCell<Calls>>, fail: &'static str) 
 fn start(s: &mut Session<Fake>, calls: &Rc<RefCell<Calls>>) -> Value {
     send(s, json!({"spim":"cw=="}), calls, "")
 }
-
-// The static error formatter must leave ProvisioningContext usable as a trait object.
-const _: fn(&mut Fake) -> &mut dyn ProvisioningContext<Error = &'static str> = |context| context;
-
 #[test]
 fn handshake_is_ordered_and_success_drops_without_cancel() {
     let calls = Rc::default();

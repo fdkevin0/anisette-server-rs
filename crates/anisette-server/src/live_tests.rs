@@ -67,7 +67,7 @@ impl Server {
         response.json().unwrap()
     }
 
-    fn headers(&self, request: &Value) -> Value {
+    fn headers(&self, request: &Value, routing: &str) -> Value {
         let value: Value = self
             .client
             .post(self.url("/v3/get_headers"))
@@ -79,6 +79,10 @@ impl Server {
             .json()
             .unwrap();
         assert_eq!(value["result"], "Headers");
+        assert!(
+            value["X-Apple-I-MD-RINFO"] == routing,
+            "unexpected V3 routing"
+        );
         assert!(!value["X-Apple-I-MD"].as_str().unwrap().is_empty());
         assert!(!value["X-Apple-I-MD-M"].as_str().unwrap().is_empty());
         value
@@ -116,11 +120,21 @@ fn send(socket: &mut tungstenite::WebSocket<TcpStream>, value: Value) {
         .unwrap();
 }
 
-fn macos_assets() -> Arc<backend::Assets> {
-    let path = std::env::var_os("ANISETTE_MACOS_BINARY").expect("set binary path explicitly");
-    Arc::new(backend::Assets::Macos(
-        adi_macos::Binary::open(std::path::Path::new(&path)).unwrap(),
-    ))
+fn load(backend: backend::Backend, variable: &str) -> Arc<backend::Assets> {
+    let path = std::env::var_os(variable).unwrap_or_else(|| panic!("set {variable} explicitly"));
+    Arc::new(backend.load(std::path::Path::new(&path)).unwrap())
+}
+
+pub(super) fn android_assets() -> Arc<backend::Assets> {
+    load(backend::Backend::Android, "ANISETTE_ANDROID_LIBS")
+}
+
+pub(super) fn macos_assets() -> Arc<backend::Assets> {
+    load(backend::Backend::Macos, "ANISETTE_MACOS_BINARY")
+}
+
+pub(super) fn windows_assets() -> Arc<backend::Assets> {
+    load(backend::Backend::Windows, "ANISETTE_WINDOWS_BINARY")
 }
 
 #[test]
@@ -138,18 +152,18 @@ fn live_macos_v3_override_and_extended_provisioning() {
     let config = RuntimeConfig::from_pairs([("ANISETTE_MACOS_V3_ROUTING", "17")]).unwrap();
     let server = Server::start(binary.clone(), &directory, config);
     let (standard, _) = provision_v3(&server, standard_v3_end);
-    check_routing(&server, &standard, "17");
+    server.headers(&standard, "17");
     let (extended, routing) = provision_v3(&server, |finish| {
         let mut end = standard_v3_end(finish);
         end["X-Apple-I-MD-RINFO"] = json!(finish.routing.to_string());
         end
     });
     let routing = routing.to_string();
-    check_routing(&server, &extended, &routing);
+    server.headers(&extended, &routing);
     drop(server);
     let server = Server::start(binary, &directory, RuntimeConfig::from_pairs([]).unwrap());
-    check_routing(&server, &standard, "17");
-    check_routing(&server, &extended, &routing);
+    server.headers(&standard, "17");
+    server.headers(&extended, &routing);
 }
 
 fn standard_v3_end(finish: &FinishData) -> Value {
@@ -159,21 +173,13 @@ fn standard_v3_end(finish: &FinishData) -> Value {
 #[test]
 #[ignore = "requires ANISETTE_ANDROID_LIBS, Apple network and permitted Unicorn JIT"]
 fn live_android_http_restart_and_standard_v3() {
-    let path = std::env::var_os("ANISETTE_ANDROID_LIBS").expect("set Android directory explicitly");
-    let assets = Arc::new(backend::Assets::Android(
-        adi_android::Libraries::open(std::path::Path::new(&path)).unwrap(),
-    ));
-    run_live(&assets, "17106176");
+    run_live(&android_assets(), "17106176");
 }
 
 #[test]
 #[ignore = "requires ANISETTE_WINDOWS_BINARY, Apple network and permitted Unicorn JIT"]
 fn live_windows_http_restart_and_standard_v3() {
-    let path = std::env::var_os("ANISETTE_WINDOWS_BINARY").expect("set Windows binary explicitly");
-    let assets = Arc::new(backend::Assets::Windows(
-        adi_windows::Binary::open(std::path::Path::new(&path)).unwrap(),
-    ));
-    run_live(&assets, "84215040");
+    run_live(&windows_assets(), "84215040");
 }
 
 fn run_live(binary: &Arc<backend::Assets>, expected_routing: &str) {
@@ -215,9 +221,9 @@ fn run_live(binary: &Arc<backend::Assets>, expected_routing: &str) {
     let identifier: [u8; 16] = serde_json::from_value(record["identifier"].clone()).unwrap();
     let request = json!({"identifier":STANDARD.encode(identifier),"adi_pb":record["adi_pb"]});
     let check_restore = || {
-        let response = server.headers(&request);
+        let routing = first["X-Apple-I-MD-RINFO"].as_str().unwrap();
+        let response = server.headers(&request, routing);
         assert!(response["X-Apple-I-MD-M"] == first["X-Apple-I-MD-M"]);
-        assert!(response["X-Apple-I-MD-RINFO"] == first["X-Apple-I-MD-RINFO"]);
     };
     check_restore();
     check_restore();
@@ -253,8 +259,8 @@ fn run_live(binary: &Arc<backend::Assets>, expected_routing: &str) {
     close(fourth_ws);
 
     let (request, _) = provision_v3(&server, standard_v3_end);
-    check_routing(&server, &request, expected_routing);
-    check_routing(&server, &request, expected_routing);
+    server.headers(&request, expected_routing);
+    server.headers(&request, expected_routing);
     drop(server);
 
     let config = RuntimeConfig::from_pairs([
@@ -264,11 +270,13 @@ fn run_live(binary: &Arc<backend::Assets>, expected_routing: &str) {
         ("ANISETTE_ANDROID_USER_AGENT", "Restart/1"),
         ("ANISETTE_MACOS_USER_AGENT", "Restart/1"),
         ("ANISETTE_WINDOWS_USER_AGENT", "Restart/1"),
+        ("ANISETTE_SERIAL_NUMBER", "new serial"),
     ])
     .unwrap();
     let server = Server::start(binary.clone(), &directory, config);
     let v1 = server.get("/");
     assert_eq!(v1["User-Agent"], "Restart/1");
+    assert_eq!(v1["X-Apple-I-SRL-NO"], "new serial");
     assert!(
         v1["X-Mme-Device-Id"] == first["X-Mme-Device-Id"],
         "device ID changed"
@@ -277,9 +285,11 @@ fn run_live(binary: &Arc<backend::Assets>, expected_routing: &str) {
         v1["X-Apple-I-MD-M"] == first["X-Apple-I-MD-M"],
         "machine ID changed"
     );
-    check_routing(&server, &request, expected_routing);
+    server.headers(&request, expected_routing);
     drop(server);
-    assert!(store::Store::open(&directory, binary.name()).is_ok());
+    let store = store::Store::open(&directory, binary.name()).unwrap();
+    let (_, _, saved) = store.load().unwrap().unwrap();
+    assert_eq!(saved.serial, "new serial");
 }
 
 fn provision_v3(server: &Server, build_end: impl FnOnce(&FinishData) -> Value) -> (Value, u64) {
@@ -308,12 +318,4 @@ fn provision_v3(server: &Server, build_end: impl FnOnce(&FinishData) -> Value) -
     assert_eq!(end["result"], "ProvisioningSuccess");
     let request = json!({"identifier":STANDARD.encode(id),"adi_pb":end["adi_pb"]});
     (request, finish.routing)
-}
-
-fn check_routing(server: &Server, request: &Value, expected: &str) {
-    let headers = server.headers(request);
-    assert!(
-        headers["X-Apple-I-MD-RINFO"] == expected,
-        "unexpected V3 routing"
-    );
 }

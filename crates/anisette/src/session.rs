@@ -28,13 +28,6 @@ pub trait ProvisioningContext {
         tk: &[u8],
         routing: Option<u64>,
     ) -> Result<Vec<u8>, Self::Error>;
-    /// A fixed, public diagnostic for a failed finish. Backend details stay private by default.
-    fn finish_error_message(_error: &Self::Error) -> &'static str
-    where
-        Self: Sized,
-    {
-        "end provisioning failed"
-    }
     /// Must release a pending handle even after finish fails. Must not panic.
     fn cancel(&mut self);
 }
@@ -171,8 +164,8 @@ impl<B: ProvisioningContext> Session<B> {
                             .expect("backend established before end")
                             .finish(&ptm, &tk, routing);
                         match result {
-                            Err(error) => self.fail(ServerMessage::EndProvisioningError {
-                                message: B::finish_error_message(&error),
+                            Err(_) => self.fail(ServerMessage::EndProvisioningError {
+                                message: "end provisioning failed",
                             }),
                             Ok(state) => {
                                 // A successful finish consumes the native provisioning handle.
