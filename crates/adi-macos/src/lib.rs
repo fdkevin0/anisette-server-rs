@@ -9,47 +9,32 @@ mod stubs;
 mod xpc;
 pub use runtime::Runtime;
 
-use anisette::protocol::verify_sha256;
-use std::{fs::File, io::Read, path::Path};
+use anisette::binary::{read_binary, verify_sha256};
+use std::path::Path;
 
 pub use macho::{Bind, Image, Segment};
 pub const BINARY_SHA256: &str = "4b6b320f08edcf5d65ed1141399b76a8d9323fee2045c577c5d2f30f35a5dae1";
-pub const MAX_BINARY_BYTES: u64 = 32 * 1024 * 1024;
+pub use anisette::binary::MAX_BINARY_BYTES;
 
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
-    Io(std::io::Error),
+    #[error("could not read ADI binary: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("ADI binary exceeds size limit")]
     TooLarge,
+    #[error("unrecognized ADI binary SHA-256")]
     UnknownBuild,
+    #[error("ADI operation failed: {0}")]
     Adi(i32),
+    #[error("{0}")]
     Execution(&'static str),
+    #[error("unsupported import: {0}")]
     UnsupportedImport(String),
-    Unicorn(unicorn_engine::unicorn_const::uc_error),
+    #[error("emulation failed: {0}")]
+    Unicorn(#[from] unicorn_engine::uc_error),
+    #[error("{0}")]
     InvalidImage(&'static str),
-}
-impl std::fmt::Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Adi(code) => write!(f, "ADI operation failed: {code}"),
-            Self::Execution(message) => f.write_str(message),
-            Self::UnsupportedImport(name) => write!(f, "unsupported import: {name}"),
-            Self::Unicorn(error) => write!(f, "emulation failed: {error}"),
-            Self::Io(error) => write!(f, "could not read ADI binary: {error}"),
-            Self::TooLarge => f.write_str("ADI binary exceeds size limit"),
-            Self::UnknownBuild => f.write_str("unrecognized ADI binary SHA-256"),
-            Self::InvalidImage(message) => f.write_str(message),
-        }
-    }
-}
-impl std::error::Error for Error {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Io(error) => Some(error),
-            Self::Unicorn(error) => Some(error),
-            _ => None,
-        }
-    }
 }
 
 #[derive(Debug)]
@@ -63,14 +48,8 @@ impl Binary {
     /// # Errors
     /// Returns an error if the file cannot be read, is not regular, exceeds the limit, fails hash verification, or has an unsupported Mach-O image.
     pub fn open(path: &Path) -> Result<Self, Error> {
-        let file = File::open(path).map_err(Error::Io)?;
-        if !file.metadata().map_err(Error::Io)?.is_file() {
-            return Err(Error::InvalidImage("binary must be a regular file"));
-        }
-        let mut bytes = Vec::new();
-        file.take(MAX_BINARY_BYTES + 1)
-            .read_to_end(&mut bytes)
-            .map_err(Error::Io)?;
+        let bytes =
+            read_binary(path)?.ok_or(Error::InvalidImage("binary must be a regular file"))?;
         Self::from_bytes(bytes)
     }
     /// Verifies the pinned binary hash before parsing its Mach-O image.
@@ -94,24 +73,6 @@ impl Binary {
     #[must_use]
     pub fn bytes(&self) -> &[u8] {
         &self.bytes
-    }
-}
-
-impl From<unicorn_engine::unicorn_const::uc_error> for Error {
-    fn from(e: unicorn_engine::unicorn_const::uc_error) -> Self {
-        Self::Unicorn(e)
-    }
-}
-
-impl From<anisette::memory::MemoryError> for Error {
-    fn from(e: anisette::memory::MemoryError) -> Self {
-        Self::Execution(e.as_str())
-    }
-}
-
-impl From<&'static str> for Error {
-    fn from(message: &'static str) -> Self {
-        Self::Execution(message)
     }
 }
 

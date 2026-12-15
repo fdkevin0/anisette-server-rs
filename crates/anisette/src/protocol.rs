@@ -1,7 +1,9 @@
+#[doc(inline)]
+pub use crate::binary::verify_sha256;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, fmt, num::NonZeroU64};
+use uuid::{Uuid, fmt::Hyphenated};
 
 pub const DSID: i64 = -2;
 pub const ADI_ERR_NOT_PROVISIONED: i32 = -45061;
@@ -13,6 +15,7 @@ pub const OP_REQUEST_OTP: u32 = 0xcfe0b46a;
 pub const OP_SET_ROUTING: u32 = 0x632b8d6e;
 pub const OP_GET_ROUTING: u32 = 0x85fe63b0;
 pub const OP_FREE: u32 = 0x3e58e7f9;
+pub const MAX_FIELD_BYTES: usize = 64 * 1024;
 pub const MAX_STATE_BYTES: usize = 3 * 1024 * 1024;
 /// Allows a maximum Base64 state plus 4 KiB for JSON and protocol fields.
 pub const MAX_MESSAGE_BYTES: usize = MAX_STATE_BYTES.div_ceil(3) * 4 + 4096;
@@ -23,16 +26,6 @@ pub const MAX_SERIAL_BYTES: usize = 64;
 #[must_use]
 pub fn valid_header_value(value: &str, max_bytes: usize) -> bool {
     !value.is_empty() && value.len() <= max_bytes && value.bytes().all(|b| (32..=126).contains(&b))
-}
-
-/// Verifies that `bytes` match an expected lowercase hex SHA-256 digest.
-#[must_use]
-pub fn verify_sha256(bytes: &[u8], expected_hex: &str) -> bool {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect::<String>()
-        == expected_hex
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -98,28 +91,20 @@ impl StateSnapshot {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum InputError {
+    #[error("input exceeds size limit")]
     TooLarge,
+    #[error("invalid JSON message")]
     InvalidJson,
+    #[error("invalid standard Base64")]
     InvalidBase64,
+    #[error("identifier must contain exactly 16 bytes")]
     InvalidIdentifier,
+    #[error("binary field must not be empty")]
     EmptyData,
 }
-
-impl fmt::Display for InputError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::TooLarge => "input exceeds size limit",
-            Self::InvalidJson => "invalid JSON message",
-            Self::InvalidBase64 => "invalid standard Base64",
-            Self::InvalidIdentifier => "identifier must contain exactly 16 bytes",
-            Self::EmptyData => "binary field must not be empty",
-        })
-    }
-}
-impl std::error::Error for InputError {}
 
 /// Error messages deliberately exclude request contents and decoder diagnostics.
 ///
@@ -153,7 +138,7 @@ pub fn decode_binary(encoded: &str, max_bytes: usize) -> Result<Vec<u8>, InputEr
 }
 
 #[derive(Clone, PartialEq, Eq)]
-pub struct Identifier([u8; 16]);
+pub struct Identifier(Uuid);
 
 impl fmt::Debug for Identifier {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -164,7 +149,7 @@ impl fmt::Debug for Identifier {
 impl Identifier {
     #[must_use]
     pub fn from_bytes(bytes: [u8; 16]) -> Self {
-        Self(bytes)
+        Self(Uuid::from_bytes(bytes))
     }
 
     /// Parses the canonical hyphenated UUID representation without changing byte order.
@@ -172,67 +157,32 @@ impl Identifier {
     /// # Errors
     /// Returns an error unless the input contains 32 ASCII hex digits in the canonical UUID layout.
     pub fn from_uuid(value: &str) -> Result<Self, InputError> {
-        if value.len() != 36 || !value.is_ascii() {
-            return Err(InputError::InvalidIdentifier);
-        }
-        let mut bytes = [0; 16];
-        let mut source = value.bytes();
-        for (i, byte) in bytes.iter_mut().enumerate() {
-            if [4, 6, 8, 10].contains(&i) && source.next() != Some(b'-') {
-                return Err(InputError::InvalidIdentifier);
-            }
-            let hi = source
-                .next()
-                .and_then(|c| (c as char).to_digit(16))
-                .ok_or(InputError::InvalidIdentifier)?;
-            let lo = source
-                .next()
-                .and_then(|c| (c as char).to_digit(16))
-                .ok_or(InputError::InvalidIdentifier)?;
-            *byte = ((hi << 4) | lo) as u8;
-        }
-        Ok(Self(bytes))
+        value
+            .parse::<Hyphenated>()
+            .map(|uuid| Self(uuid.into_uuid()))
+            .map_err(|_| InputError::InvalidIdentifier)
     }
 
     #[must_use]
     pub fn bytes(&self) -> [u8; 16] {
-        self.0
+        self.0.into_bytes()
     }
+
     /// Decodes an identifier from its standard Base64 representation.
     ///
     /// # Errors
     /// Returns an error unless standard Base64 decodes to exactly 16 bytes.
     pub fn decode(encoded: &str) -> Result<Self, InputError> {
-        let bytes = decode_binary(encoded, 16).map_err(|_| InputError::InvalidIdentifier)?;
-        Ok(Self(
-            bytes
-                .try_into()
-                .map_err(|_| InputError::InvalidIdentifier)?,
-        ))
+        let mut bytes = [0; 16];
+        match STANDARD.decode_slice(encoded, &mut bytes) {
+            Ok(16) => Ok(Self::from_bytes(bytes)),
+            _ => Err(InputError::InvalidIdentifier),
+        }
     }
 
     #[must_use]
     pub fn uuid(&self) -> String {
-        let b = self.0;
-        format!(
-            "{:02X}{:02X}{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}",
-            b[0],
-            b[1],
-            b[2],
-            b[3],
-            b[4],
-            b[5],
-            b[6],
-            b[7],
-            b[8],
-            b[9],
-            b[10],
-            b[11],
-            b[12],
-            b[13],
-            b[14],
-            b[15]
-        )
+        format!("{:X}", self.0)
     }
 
     /// Dadoum's Android mapping; not a mapping for macOS or Windows identities.

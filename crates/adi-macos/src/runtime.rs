@@ -1,16 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Memory layout and import model adapted from os-findmy-e macOS-ADI-emulator/harness.py.
-use crate::{Binary, Error};
-use anisette::memory::Heap;
-use std::{collections::BTreeMap, fmt};
+use crate::{Binary, Error, xpc};
+use anisette::guest;
+use std::{collections::BTreeMap, rc::Rc};
 use unicorn_engine::{
-    RegisterX86, Unicorn,
+    RegisterX86 as Reg, uc_error,
     unicorn_const::{Arch, Mode, Prot},
 };
 
-pub(crate) const RETURN: u64 = 0x40000000;
-pub(crate) const HEAP: u64 = 0x40010000;
-const HEAP_SIZE: u64 = 0x01000000;
 const STACK: u64 = 0x50000000;
 const STACK_SIZE: u64 = 0x00200000;
 const STUB: u64 = 0x60000000;
@@ -19,14 +16,6 @@ const DATA: u64 = 0x60020000;
 const SCRATCH: u64 = 0x60040000;
 const OBJECT: u64 = 0x60080000;
 const ARENA_SIZE: u64 = 0x40000;
-const ARGUMENTS: [RegisterX86; 6] = [
-    RegisterX86::RDI,
-    RegisterX86::RSI,
-    RegisterX86::RDX,
-    RegisterX86::RCX,
-    RegisterX86::R8,
-    RegisterX86::R9,
-];
 const DATA_SYMBOLS: &[&str] = &[
     "stack_chk_guard",
     "kCFAllocatorDefault",
@@ -51,98 +40,75 @@ const DATA_SYMBOLS: &[&str] = &[
     "xpc_error_connection_invalid",
 ];
 
+#[derive(Default)]
 pub(crate) struct Env {
-    pub symbols: BTreeMap<u64, String>,
     pub cells: BTreeMap<String, u64>,
-    pub heap: Heap,
-    pub scratch: u64,
-    pub object: u64,
-    pub fault: Option<Error>,
-    pub runloop: bool,
+    pub arena: Arena,
     pub listener_block: Option<u64>,
     pub peer_block: Option<u64>,
-    pub objects: BTreeMap<u64, crate::xpc::Object>,
-    pub reply: Option<BTreeMap<String, Vec<u8>>>,
     pub fs: crate::filesystem::FileSystem,
     pub errno: u64,
     pub host_uuid: [u8; 16],
 }
-impl Env {
-    fn new() -> Result<Self, Error> {
-        Ok(Self {
-            symbols: BTreeMap::new(),
-            cells: BTreeMap::new(),
-            heap: Heap::new(HEAP, HEAP_SIZE)?,
-            scratch: SCRATCH,
-            object: OBJECT,
-            fault: None,
-            runloop: false,
-            listener_block: None,
-            peer_block: None,
-            objects: BTreeMap::new(),
-            reply: None,
-            fs: Default::default(),
-            errno: 0,
-            host_uuid: [0; 16],
-        })
-    }
+#[derive(Clone, Default)]
+pub(crate) struct Arena {
+    scratch: u64,
+    object: u64,
+    pub objects: BTreeMap<u64, xpc::Object>,
+    pub reply: Option<xpc::Dictionary>,
+}
+impl Arena {
     pub fn scratch(&mut self, size: u64) -> Result<u64, Error> {
-        bump(&mut self.scratch, SCRATCH + ARENA_SIZE, size)
+        Ok(SCRATCH + bump(&mut self.scratch, ARENA_SIZE, size)?)
     }
     pub fn object(&mut self, size: u64) -> Result<u64, Error> {
-        bump(&mut self.object, OBJECT + ARENA_SIZE, size)
+        Ok(OBJECT + bump(&mut self.object, ARENA_SIZE, size)?)
     }
 }
 fn bump(cursor: &mut u64, end: u64, size: u64) -> Result<u64, Error> {
     let size = size
-        .checked_add(15)
-        .ok_or(Error::Execution("arena allocation overflow"))?
-        & !15;
+        .checked_next_multiple_of(16)
+        .ok_or("arena allocation overflow")?;
     let next = cursor
         .checked_add(size)
         .filter(|n| *n <= end)
-        .ok_or(Error::Execution("emulated arena exhausted"))?;
-    let address = *cursor;
-    *cursor = next;
-    Ok(address)
+        .ok_or("emulated arena exhausted")?;
+    Ok(std::mem::replace(cursor, next))
 }
-pub(crate) type Cpu<'a> = Unicorn<'a, Env>;
-pub struct Runtime {
-    pub(crate) cpu: Cpu<'static>,
-    poisoned: bool,
-}
-impl fmt::Debug for Runtime {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Runtime")
-            .field("poisoned", &self.poisoned)
-            .finish_non_exhaustive()
+anisette::guest_runtime!(Runtime, pub(crate) Cpu<Env>, Error::Execution);
+impl guest::Guest for Env {
+    type Error = Error;
+    type Reg = Reg;
+    const CPU: (Arch, Mode) = (Arch::X86, Mode::MODE_64);
+    const HEAP: u64 = 0x40010000;
+    const ARGS: &'static [Reg] = &[Reg::RDI, Reg::RSI, Reg::RDX, Reg::RCX, Reg::R8, Reg::R9];
+    const PC: Reg = Reg::RIP;
+    const RESULT: Reg = Reg::RAX;
+    const RETURN: u64 = 0x40000000;
+    const RET: &'static [u8] = &[0xc3];
+    const UNKNOWN_IMPORT: &'static str = "invalid import stub";
+    fn stack(cpu: &mut Cpu<'_>) -> Result<(), uc_error> {
+        let stack = STACK + STACK_SIZE - 4096;
+        cpu.mem_write(stack, &Self::RETURN.to_le_bytes())?;
+        cpu.reg_write(Reg::RSP, stack)?;
+        cpu.reg_write(Reg::RBP, 0)
     }
 }
 impl Runtime {
-    pub(crate) fn ensure_usable(&self) -> Result<(), Error> {
-        if self.poisoned {
-            return Err(Error::Execution("runtime unusable after failed execution"));
-        }
-        Ok(())
-    }
-
     /// Creates a macOS emulator from a verified binary without booting the daemon.
     ///
     /// # Errors
     /// Returns an error if randomness, guest memory setup, import binding, or emulator initialization fails.
     pub fn new(binary: &Binary) -> Result<Self, Error> {
-        let mut cpu = Unicorn::new_with_data(Arch::X86, Mode::MODE_64, Env::new()?)?;
-        for (address, size, prot) in [
-            (RETURN, 4096, Prot::READ | Prot::EXEC),
-            (HEAP, HEAP_SIZE, Prot::READ | Prot::WRITE),
-            (STACK, STACK_SIZE, Prot::READ | Prot::WRITE),
-            (STUB, STUB_SIZE, Prot::READ | Prot::WRITE),
-            (DATA, STUB_SIZE, Prot::READ | Prot::WRITE),
-            (SCRATCH, ARENA_SIZE, Prot::READ | Prot::WRITE),
-            (OBJECT, ARENA_SIZE, Prot::READ | Prot::WRITE),
-        ] {
-            cpu.mem_map(address, size, prot)?;
-        }
+        let mut cpu = guest::cpu(
+            Env::default(),
+            &[
+                (STACK, STACK_SIZE),
+                (DATA, STUB_SIZE),
+                (SCRATCH, ARENA_SIZE),
+                (OBJECT, ARENA_SIZE),
+            ],
+        )?;
         for segment in &binary.image().segments {
             if segment.name == "__PAGEZERO" || segment.size == 0 {
                 continue;
@@ -157,204 +123,94 @@ impl Runtime {
                 &binary.bytes()[segment.file_offset..segment.file_offset + segment.file_size],
             )?;
         }
-        let errno = cpu.get_data_mut().scratch(8)?;
-        cpu.get_data_mut().errno = errno;
-        getrandom::fill(&mut cpu.get_data_mut().host_uuid)
-            .map_err(|_| Error::Execution("host random source failed"))?;
-        cpu.mem_write(STUB, &vec![0xc3; STUB_SIZE as usize])?;
-        cpu.mem_protect(STUB, STUB_SIZE, Prot::READ | Prot::EXEC)?;
+        let env = &mut cpu.get_data_mut().os;
+        env.errno = env.arena.scratch(8)?;
+        getrandom::fill(&mut env.host_uuid).map_err(|_| "host random source failed")?;
+        let mut symbols = BTreeMap::new();
         let mut addresses = BTreeMap::new();
         for binding in &binary.image().bindings {
             let name = binding.symbol.trim_start_matches('_');
             if !addresses.contains_key(name) {
-                let index = addresses.len() as u64;
-                if index * 16 >= STUB_SIZE {
+                let offset = addresses.len() as u64 * 16;
+                if offset >= STUB_SIZE {
                     return Err(Error::Execution("too many imports"));
                 }
                 let address = if DATA_SYMBOLS.contains(&name) {
-                    let cell = DATA + index * 16;
-                    cpu.mem_write(cell, &(OBJECT + index * 16).to_le_bytes())?;
-                    cpu.get_data_mut().cells.insert(name.to_owned(), cell);
+                    let cell = DATA + offset;
+                    cpu.mem_write(cell, &(OBJECT + offset).to_le_bytes())?;
+                    cpu.get_data_mut().os.cells.insert(name.to_owned(), cell);
                     cell
                 } else {
-                    let address = STUB + index * 16;
-                    cpu.get_data_mut().symbols.insert(address, name.to_owned());
+                    let address = STUB + offset;
+                    symbols.insert(address, name.to_owned());
                     address
                 };
-                addresses.insert(name.to_owned(), address);
+                addresses.insert(name, address);
             }
-            cpu.mem_write(
-                binding.address,
-                &addresses[name]
-                    .wrapping_add_signed(binding.addend)
-                    .to_le_bytes(),
-            )?;
+            let address = addresses[name].wrapping_add_signed(binding.addend);
+            cpu.mem_write(binding.address, &address.to_le_bytes())?;
         }
-        cpu.get_data_mut().object = OBJECT + (addresses.len() as u64) * 16;
-        cpu.add_code_hook(STUB, STUB + STUB_SIZE - 1, |cpu, address, _| {
-            let Some(name) = cpu.get_data().symbols.get(&address).cloned() else {
-                cpu.get_data_mut().fault = Some(Error::Execution("invalid import stub"));
-                let _ = cpu.emu_stop();
-                return;
-            };
-            match import(cpu, &name) {
-                Ok(Some(value)) => {
-                    if let Err(error) = cpu.reg_write(RegisterX86::RAX, value) {
-                        cpu.get_data_mut().fault = Some(error.into());
-                        let _ = cpu.emu_stop();
-                    }
-                }
-                Ok(None) => {}
-                Err(error) => {
-                    cpu.get_data_mut().fault = Some(error);
-                    let _ = cpu.emu_stop();
-                }
-            }
-        })?;
-        Ok(Self {
-            cpu,
-            poisoned: false,
-        })
-    }
-    pub(crate) fn invoke(&mut self, address: u64, args: &[u64], boot: bool) -> Result<u64, Error> {
-        self.invoke_with_budget(address, args, boot, 5_000_000, 50_000_000)
-    }
-    fn invoke_with_budget(
-        &mut self,
-        address: u64,
-        args: &[u64],
-        boot: bool,
-        micros: u64,
-        instructions: usize,
-    ) -> Result<u64, Error> {
-        self.ensure_usable()?;
-        if args.len() > 6 || micros == 0 || instructions == 0 {
-            return Err(Error::Execution("invalid invocation budget or arguments"));
-        }
-        self.poisoned = true;
-        for (i, reg) in ARGUMENTS.iter().enumerate() {
-            self.cpu
-                .reg_write(*reg, args.get(i).copied().unwrap_or(0))?;
-        }
-        let rsp = STACK + STACK_SIZE - 4096;
-        self.cpu.mem_write(rsp, &RETURN.to_le_bytes())?;
-        self.cpu.reg_write(RegisterX86::RSP, rsp)?;
-        self.cpu.reg_write(RegisterX86::RBP, 0)?;
-        self.cpu.get_data_mut().fault = None;
-        self.cpu.get_data_mut().runloop = false;
-        self.cpu.emu_start(address, RETURN, micros, instructions)?;
-        if let Some(error) = self.cpu.get_data_mut().fault.take() {
-            return Err(error);
-        }
-        if !(self.cpu.reg_read(RegisterX86::RIP)? == RETURN || boot && self.cpu.get_data().runloop)
-        {
-            return Err(Error::Execution("execution budget exhausted"));
-        }
-        self.poisoned = false;
-        Ok(self.cpu.reg_read(RegisterX86::RAX)?)
+        let arena = &mut cpu.get_data_mut().os.arena;
+        arena.object(addresses.len() as u64 * 16)?;
+        guest::bind(&mut cpu, STUB, STUB_SIZE, symbols.into(), import)?;
+        Ok(Self { cpu })
     }
     /// Starts the pinned daemon, reaches its run loop, then installs a synthetic XPC peer.
     ///
     /// # Errors
     /// Returns an error if execution fails or the daemon does not establish its run loop and XPC handlers.
     pub fn boot(&mut self) -> Result<(), Error> {
-        let path = self.cpu.get_data_mut().scratch(32)?;
+        let arena = &mut self.cpu.get_data_mut().os.arena;
+        let path = arena.scratch(32)?;
+        let argv = arena.scratch(16)?;
         self.cpu.mem_write(path, b"/usr/libexec/adid\0")?;
-        let argv = self.cpu.get_data_mut().scratch(16)?;
-        self.cpu.mem_write(argv, &path.to_le_bytes())?;
-        self.cpu.mem_write(argv + 8, &0u64.to_le_bytes())?;
-        self.invoke(0x100030eb0, &[1, argv], true)?;
-        if !self.cpu.get_data().runloop {
-            return Err(Error::Execution("daemon did not reach run loop"));
-        }
-        let peer = crate::xpc::object(&mut self.cpu, crate::xpc::Object::Peer)?;
-        let block = self
-            .cpu
-            .get_data()
-            .listener_block
-            .ok_or(Error::Execution("missing listener block"))?;
-        self.invoke_block(block, peer)?;
-        if self.cpu.get_data().peer_block.is_none() {
+        self.cpu
+            .mem_write(argv, [path, 0].map(u64::to_le_bytes).as_flattened())?;
+        guest::invoke(&mut self.cpu, 0x100030eb0, &[1, argv], guest::Stop::RunLoop)?;
+        let peer = xpc::object(&mut self.cpu, xpc::Object::Peer)?;
+        let listener = self.cpu.get_data().os.listener_block;
+        self.invoke_block(listener.ok_or("missing listener block")?, peer)?;
+        if self.cpu.get_data().os.peer_block.is_none() {
             return Err(Error::Execution("missing peer block"));
         }
         Ok(())
     }
     fn invoke_block(&mut self, block: u64, argument: u64) -> Result<(), Error> {
         let function = read_u64(&self.cpu, block + 16)?;
-        self.invoke(function, &[block, argument], false)?;
+        let args = [block, argument];
+        guest::invoke(&mut self.cpu, function, &args, guest::Stop::Return)?;
         Ok(())
     }
-    pub(crate) fn call(&mut self, code: u32, body: &[u8]) -> Result<(i32, Vec<u8>), Error> {
-        if body.len() > 128 * 1024 {
-            return Err(Error::Execution("ADI request too large"));
-        }
-        let block = self
-            .cpu
-            .get_data()
-            .peer_block
-            .ok_or(Error::Execution("daemon not booted"))?;
-        let scratch = self.cpu.get_data().scratch;
-        let cursor = self.cpu.get_data().object;
-        let saved = self.cpu.get_data().objects.clone();
-        let result = (|| {
-            let mut request = Vec::new();
-            for word in [1u32, code, 1] {
-                request.extend(word.to_be_bytes());
-            }
-            request.extend(body);
-            self.cpu.get_data_mut().reply = None;
-            let message = crate::xpc::object(
-                &mut self.cpu,
-                crate::xpc::Object::Dictionary(BTreeMap::from([("data".into(), request)])),
-            )?;
-            self.invoke_block(block, message)?;
-            let reply = self
-                .cpu
-                .get_data_mut()
-                .reply
-                .take()
-                .ok_or(Error::Execution("missing XPC reply"))?;
-            let data = reply
-                .get("data")
-                .ok_or(Error::Execution("missing ADI reply data"))?;
-            let header = data.get(..4).ok_or(Error::Execution("short ADI reply"))?;
-            let status = i32::from_be_bytes([header[0], header[1], header[2], header[3]]);
-            Ok((status, data[4..].to_vec()))
-        })();
-        let env = self.cpu.get_data_mut();
-        env.scratch = scratch;
-        env.object = cursor;
-        env.objects = saved;
-        env.reply = None;
-        result
+    pub(crate) fn exchange(&mut self, request: Vec<u8>) -> Result<Vec<u8>, Error> {
+        let env = &mut self.cpu.get_data_mut().os;
+        let block = env.peer_block.ok_or("daemon not booted")?;
+        env.arena.reply = None;
+        // Keep the daemon's boot objects across both successful calls and faults.
+        let saved = env.arena.clone();
+        let message = xpc::Object::Dictionary(BTreeMap::from([("data".into(), request)]).into());
+        let result =
+            xpc::object(&mut self.cpu, message).and_then(|msg| self.invoke_block(block, msg));
+        let reply = std::mem::replace(&mut self.cpu.get_data_mut().os.arena, saved).reply;
+        result?;
+        let mut reply = Rc::unwrap_or_clone(reply.ok_or("missing XPC reply")?);
+        reply.remove("data").ok_or("missing ADI reply data".into())
     }
 }
 pub(crate) fn read_u64(cpu: &Cpu<'_>, address: u64) -> Result<u64, Error> {
-    let mut bytes = [0u8; 8];
-    cpu.mem_read(address, &mut bytes)?;
-    Ok(u64::from_le_bytes(bytes))
-}
-pub(crate) fn argument(cpu: &Cpu<'_>, index: usize) -> Result<u64, Error> {
-    Ok(cpu.reg_read(ARGUMENTS[index])?)
+    Ok(u64::from_le_bytes(anisette::guest::read(cpu, address)?))
 }
 fn import(cpu: &mut Cpu<'_>, name: &str) -> Result<Option<u64>, Error> {
-    if let Some(value) = crate::xpc::call(cpu, name)? {
-        return Ok(Some(value));
-    }
-    if let Some(value) = crate::stubs::call(cpu, name)? {
-        return Ok(Some(value));
-    }
+    let args @ [a, b, c, ..]: [u64; 6] = guest::arguments(cpu)?;
     let value = match name {
         // The guest stack is fully mapped; this probe must preserve RAX (allocation size).
         "chkstk_darwin" => return Ok(None),
         "CFRunLoopRun" => {
-            cpu.get_data_mut().runloop = true;
-            cpu.emu_stop()?;
+            guest::run_loop(cpu)?;
             return Ok(None);
         }
         "os_transaction_create"
         | "CFFileDescriptorCreate"
-        | "CFFileDescriptorCreateRunLoopSource" => cpu.get_data_mut().object(64)?,
+        | "CFFileDescriptorCreateRunLoopSource" => cpu.get_data_mut().os.arena.object(64)?,
         "os_release"
         | "pthread_set_qos_class_self_np"
         | "ptrace"
@@ -373,71 +229,38 @@ fn import(cpu: &mut Cpu<'_>, name: &str) -> Result<Option<u64>, Error> {
         | "CFRunLoopAddSource"
         | "CFFileDescriptorEnableCallBacks"
         | "CFRelease" => 0,
-        "arc4random" => {
-            let mut bytes = [0u8; 4];
-            getrandom::fill(&mut bytes)
-                .map_err(|_| Error::Execution("host random source failed"))?;
-            u64::from(u32::from_le_bytes(bytes))
-        }
-        "arc4random_buf" => {
-            let p = argument(cpu, 0)?;
-            let n = argument(cpu, 1)?;
-            if n > HEAP_SIZE {
-                return Err(Error::Execution("random buffer too large"));
-            }
-            let mut bytes = vec![0; n as usize];
-            getrandom::fill(&mut bytes)
-                .map_err(|_| Error::Execution("host random source failed"))?;
-            cpu.mem_write(p, &bytes)?;
-            0
-        }
+        "arc4random" => u64::from(getrandom::u32().map_err(|_| "host random source failed")?),
         "getpid" => 4242,
         "getuid" => 501,
         "umask" => 0o022,
         "kqueue" => 0x34,
         "sysconf" => 4096,
         "sysctlbyname" => {
-            let p = argument(cpu, 1)?;
-            let lenp = argument(cpu, 2)?;
-            if p != 0 && lenp != 0 {
-                let n = read_u64(cpu, lenp)?.min(8);
-                cpu.mem_write(p, &vec![0; n as usize])?;
+            if b != 0 && c != 0 {
+                let n = read_u64(cpu, c)?.min(8);
+                cpu.mem_write(b, &[0; 8][..n as usize])?;
             }
             0
         }
         "mmap" => {
-            let n = argument(cpu, 1)?;
-            let rounded = n
-                .checked_add(4095)
-                .ok_or(Error::Execution("mmap overflow"))?
-                & !4095;
+            let rounded = b.checked_next_multiple_of(4096).ok_or("mmap overflow")?;
             let p = cpu.get_data_mut().heap.allocate(rounded, 4096)?;
             cpu.mem_write(p, &vec![0; rounded as usize])?;
             p
         }
-        "munmap" => {
-            let p = argument(cpu, 0)?;
-            cpu.get_data_mut().heap.release(p)?;
-            0
-        }
         "gettimeofday" => {
-            let p = argument(cpu, 0)?;
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
-                .map_err(|_| Error::Execution("host clock before epoch"))?;
-            if p != 0 {
-                cpu.mem_write(p, &now.as_secs().to_le_bytes())?;
-                cpu.mem_write(p + 8, &u64::from(now.subsec_micros()).to_le_bytes())?;
+                .map_err(|_| "host clock before epoch")?;
+            if a != 0 {
+                cpu.mem_write(a, &now.as_secs().to_le_bytes())?;
+                cpu.mem_write(a + 8, &u64::from(now.subsec_micros()).to_le_bytes())?;
             }
             0
         }
-        "malloc" => {
-            let size = argument(cpu, 0)?;
-            cpu.get_data_mut().heap.allocate(size, 16)?
-        }
-        "free" => {
-            let address = argument(cpu, 0)?;
-            cpu.get_data_mut().heap.release(address)?;
+        "malloc" => cpu.get_data_mut().heap.allocate(a, 16)?,
+        "free" | "munmap" => {
+            cpu.get_data_mut().heap.release(a)?;
             0
         }
         "pthread_rwlock_init"
@@ -445,15 +268,17 @@ fn import(cpu: &mut Cpu<'_>, name: &str) -> Result<Option<u64>, Error> {
         | "pthread_rwlock_wrlock"
         | "pthread_rwlock_unlock"
         | "pthread_rwlock_destroy" => 0,
-        "CFRunLoopGetMain" | "CFRunLoopGetCurrent" => cpu.get_data_mut().object(32)?,
-        _ => return Err(Error::UnsupportedImport(name.to_owned())),
+        "CFRunLoopGetMain" | "CFRunLoopGetCurrent" => cpu.get_data_mut().os.arena.object(32)?,
+        _ => xpc::call(cpu, name, args)?,
     };
     Ok(Some(value))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Arch, Env, Error, Mode, Prot, Runtime, STACK, STACK_SIZE, Unicorn, bump};
+    use super::{
+        BTreeMap, Env, Error, Prot, Reg, Runtime, STACK, STACK_SIZE, STUB, bump, guest, import,
+    };
     #[test]
     fn bounded_arenas_reject_overflow() {
         let mut cursor = 16;
@@ -463,22 +288,58 @@ mod tests {
         assert_eq!(bump(&mut cursor, 32, 16).unwrap(), 16);
     }
     #[test]
+    fn sent_reply_keeps_its_data_when_the_guest_reuses_the_dictionary() {
+        use super::{SCRATCH, xpc::call};
+        let mut cpu = guest::cpu(Env::default(), &[(SCRATCH, 4096)]).unwrap();
+        let key = SCRATCH + 128;
+        cpu.mem_write(key, b"data\0ab").unwrap();
+        let d = call(&mut cpu, "xpc_dictionary_create_reply", [0; 6]).unwrap();
+        let set = "xpc_dictionary_set_data";
+        call(&mut cpu, set, [d, key, key + 5, 1, 0, 0]).unwrap();
+        call(&mut cpu, "xpc_dictionary_send_reply", [d, 0, 0, 0, 0, 0]).unwrap();
+        call(&mut cpu, set, [d, key, key + 6, 1, 0, 0]).unwrap();
+        let ptr = call(&mut cpu, "xpc_dictionary_get_data", [d, key, 0, 0, 0, 0]).unwrap();
+        assert_eq!(guest::read(&cpu, ptr).unwrap(), *b"b");
+        let sent = cpu.get_data().os.arena.reply.as_ref().unwrap();
+        assert_eq!(sent["data"], b"a");
+    }
+    #[test]
+    fn run_loop_stop_is_valid_only_for_daemon_startup() {
+        let mut cpu = guest::cpu(Env::default(), &[(STACK, STACK_SIZE)]).unwrap();
+        let probe = STUB + 16;
+        let symbols = BTreeMap::from([
+            (STUB, "CFRunLoopRun".to_owned()),
+            (probe, "chkstk_darwin".to_owned()),
+        ]);
+        guest::bind(&mut cpu, STUB, 4096, symbols.into(), import).unwrap();
+        cpu.reg_write(Reg::RAX, 8192).unwrap();
+        assert!(matches!(
+            guest::invoke(&mut cpu, probe, &[], guest::Stop::RunLoop),
+            Err(Error::Execution("daemon did not reach run loop"))
+        ));
+        assert_eq!(
+            guest::invoke(&mut cpu, probe, &[], guest::Stop::Return).unwrap(),
+            8192
+        );
+        guest::invoke(&mut cpu, STUB, &[], guest::Stop::RunLoop).unwrap();
+        assert!(matches!(
+            guest::invoke(&mut cpu, STUB, &[], guest::Stop::Return),
+            Err(Error::Execution("execution budget exhausted"))
+        ));
+        assert!(cpu.get_data().poisoned());
+    }
+    #[test]
     fn execution_budget_stops_loop_and_poisoned_runtime_cannot_resume() {
-        let mut cpu =
-            Unicorn::new_with_data(Arch::X86, Mode::MODE_64, Env::new().unwrap()).unwrap();
-        cpu.mem_map(STACK, STACK_SIZE, Prot::ALL).unwrap();
+        let mut cpu = guest::cpu(Env::default(), &[(STACK, STACK_SIZE)]).unwrap();
         cpu.mem_map(0x1000, 4096, Prot::ALL).unwrap();
         cpu.mem_write(0x1000, &[0xeb, 0xfe]).unwrap();
-        let mut runtime = Runtime {
-            cpu,
-            poisoned: false,
-        };
+        let mut runtime = Runtime { cpu };
         assert!(matches!(
-            runtime.invoke_with_budget(0x1000, &[], false, 100_000, 100),
+            guest::invoke(&mut runtime.cpu, 0x1000, &[], guest::Stop::Return),
             Err(Error::Execution("execution budget exhausted"))
         ));
         assert!(matches!(
-            runtime.invoke(0x1000, &[], false),
+            guest::invoke(&mut runtime.cpu, 0x1000, &[], guest::Stop::Return),
             Err(Error::Execution("runtime unusable after failed execution"))
         ));
         assert!(

@@ -1,7 +1,7 @@
 use super::{BTreeMap, Binary, Error, Runtime};
 use crate::{
     BINARY_SHA256,
-    filesystem::{FileSystem, valid_path},
+    filesystem::{FileSystem, ROOT, valid_path},
 };
 use anisette::protocol::StateSnapshot;
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -20,7 +20,7 @@ fn filesystem(files: &BTreeMap<String, String>) -> Result<FileSystem, Error> {
         let bytes = STANDARD
             .decode(encoded)
             .map_err(|_| "invalid state encoding")?;
-        let fd = fs
+        let (fd, _) = fs
             .open(path.clone(), 0xc0000000, 0, 1)
             .map_err(|_| "invalid state file")?;
         fs.write(fd, &bytes)?;
@@ -35,10 +35,10 @@ impl Runtime {
     /// # Errors
     /// Returns an error if the runtime is poisoned, serialization fails, or the snapshot exceeds the state limit.
     pub fn export_state(&self, identifier: [u8; 16]) -> Result<Vec<u8>, Error> {
-        if self.poisoned {
+        if self.cpu.get_data().poisoned() {
             return Err("failed runtime cannot export state".into());
         }
-        let env = self.cpu.get_data();
+        let env = &self.cpu.get_data().os;
         let files = env
             .fs
             .files
@@ -56,14 +56,13 @@ impl Runtime {
         let state = StateSnapshot::decode(bytes, PROVIDER, BINARY_SHA256, identifier)?;
         let fs = filesystem(&state.files)?;
         let mut runtime = Self::new(binary)?;
-        runtime.cpu.get_data_mut().host_uuid = state.host_uuid;
-        runtime.cpu.get_data_mut().fs = fs;
-        for path in state.files.keys() {
-            let mut parent = path.as_str();
-            while let Some((p, _)) = parent.rsplit_once('\\') {
-                runtime.cpu.get_data_mut().directories.insert(p.into());
-                parent = p;
-            }
+        let env = &mut runtime.cpu.get_data_mut().os;
+        env.host_uuid = state.host_uuid;
+        env.fs = fs;
+        // Every accepted state file is a direct child of ROOT.
+        if !env.fs.files.is_empty() {
+            env.directories
+                .extend(ROOT.match_indices('\\').map(|(i, _)| ROOT[..i].to_owned()));
         }
         if runtime.initialize()? < 0 {
             return Err("restored Windows initialization failed".into());

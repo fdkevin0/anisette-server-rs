@@ -4,26 +4,26 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use std::collections::BTreeMap;
 
 const PROVIDER: &str = "macos-adid";
+const ROOT: &str = "/var/db/fpsd/adi/";
 
 fn filesystem(files: &BTreeMap<String, String>) -> Result<FileSystem, Error> {
     if files.len() > 64 {
-        return Err(Error::Execution("too many state files"));
+        return Err("too many state files".into());
     }
     let mut fs = FileSystem::default();
     for (path, encoded) in files {
-        if !FileSystem::valid_path(path) || !path.starts_with("/var/db/fpsd/adi/") {
-            return Err(Error::Execution("invalid state path"));
+        if !FileSystem::valid_path(path) || !path.starts_with(ROOT) {
+            return Err("invalid state path".into());
         }
         let bytes = STANDARD
             .decode(encoded)
-            .map_err(|_| Error::Execution("invalid state encoding"))?;
+            .map_err(|_| "invalid state encoding")?;
         let fd = fs
             .open(path.clone(), 0x202)
-            .map_err(|_| Error::Execution("invalid state file"))?;
+            .map_err(|_| "invalid state file")?;
         fs.write(fd, &bytes)
-            .map_err(|_| Error::Execution("state file exceeds limit"))?;
-        fs.close(fd)
-            .map_err(|_| Error::Execution("state close failed"))?;
+            .map_err(|_| "state file exceeds limit")?;
+        fs.close(fd).map_err(|_| "state close failed")?;
     }
     Ok(fs)
 }
@@ -34,13 +34,13 @@ impl Runtime {
     /// # Errors
     /// Returns an error if the runtime is poisoned, serialization fails, or the snapshot exceeds the state limit.
     pub fn export_state(&self, identifier: [u8; 16]) -> Result<Vec<u8>, Error> {
-        self.ensure_usable()?;
-        let data = self.cpu.get_data();
+        self.cpu.get_data().ensure_usable()?;
+        let data = &self.cpu.get_data().os;
         let files = data
             .fs
             .files
             .iter()
-            .filter(|(p, _)| p.starts_with("/var/db/fpsd/adi/"))
+            .filter(|(p, _)| p.starts_with(ROOT))
             .map(|(p, b)| (p.clone(), STANDARD.encode(b)))
             .collect();
         StateSnapshot::encode(PROVIDER, BINARY_SHA256, identifier, data.host_uuid, files)
@@ -51,12 +51,11 @@ impl Runtime {
     /// # Errors
     /// Returns an error for invalid state size, identity, version, binary hash, or files, or if backend initialization fails.
     pub fn restore(binary: &Binary, identifier: [u8; 16], bytes: &[u8]) -> Result<Self, Error> {
-        let state = StateSnapshot::decode(bytes, PROVIDER, BINARY_SHA256, identifier)
-            .map_err(Error::Execution)?;
+        let state = StateSnapshot::decode(bytes, PROVIDER, BINARY_SHA256, identifier)?;
         let fs = filesystem(&state.files)?;
         let mut runtime = Self::new(binary)?;
-        runtime.cpu.get_data_mut().host_uuid = state.host_uuid;
-        runtime.cpu.get_data_mut().fs = fs;
+        runtime.cpu.get_data_mut().os.host_uuid = state.host_uuid;
+        runtime.cpu.get_data_mut().os.fs = fs;
         runtime.boot()?;
         Ok(runtime)
     }

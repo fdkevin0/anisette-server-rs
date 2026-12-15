@@ -21,18 +21,15 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         },
     )?;
     let (cpim, session) = runtime.start_provisioning(&spim)?;
-    let result = (|| -> Result<_, Box<dyn std::error::Error + Send + Sync>> {
-        let finish = exchange.finish(&cpim)?;
-        runtime.finish_provisioning(session, &finish.ptm, &finish.tk)?;
-        Ok(finish.routing)
-    })();
-    let routing = match result {
-        Ok(r) => r,
-        Err(e) => {
+    let routing = exchange
+        .finish(&cpim)
+        .and_then(|finish| {
+            runtime.finish_provisioning(session, &finish.ptm, &finish.tk)?;
+            Ok(finish.routing)
+        })
+        .inspect_err(|_| {
             let _ = runtime.cancel_provisioning(session);
-            return Err(e);
-        }
-    };
+        })?;
     assert!(runtime.is_machine_provisioned()?);
     println!(
         "Android routing from standard ptm/tk matches Apple: {}",

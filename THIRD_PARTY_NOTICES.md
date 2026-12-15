@@ -9,12 +9,12 @@ Repository source code is licensed under `GPL-2.0-only` (see [LICENSE](LICENSE))
 
 ## Android backend (`crates/adi-android`)
 
-- `crates/adi-android/src/runtime.rs` adapts the ARM64 Unicorn memory layout and symbol hook behavior from [malmeloo/Anisette.py](https://github.com/malmeloo/Anisette.py/tree/627c9c663062bd872182b653113759c9d66b7e13) (`src/anisette/vm/_vm.py` and `_hooks.py`). Its MIT copyright and permission notice is preserved in `crates/adi-android/LICENSE-MIT-Anisette.py`.
-- The ADI dispatcher framing and shared allocator follow the `GPL-2.0-only` `os-findmy-e` reference; the combined crate is licensed under `GPL-2.0-only` (`crates/adi-android/LICENSE`).
+- `crates/adi-android/src/runtime.rs` and `crates/anisette/src/guest.rs` adapt the ARM64 Unicorn memory layout and symbol hook behavior from [malmeloo/Anisette.py](https://github.com/malmeloo/Anisette.py/tree/627c9c663062bd872182b653113759c9d66b7e13) (`src/anisette/vm/_vm.py` and `_hooks.py`). Its MIT copyright and permission notice is preserved in `crates/adi-android/LICENSE-MIT-Anisette.py`.
+- The ADI dispatcher framing (`crates/anisette/src/guest/commands.rs`) and shared allocator follow the `GPL-2.0-only` `os-findmy-e` reference. The combined crate is licensed under `GPL-2.0-only` (`crates/adi-android/LICENSE`).
 
 ## Windows backend (`crates/adi-windows`)
 
-- `crates/adi-windows` uses a locally authored PE loader and bounded Win64 API shim together with the `GPL-2.0-only` `os-findmy-e` ADI dispatcher framing and shared guest allocator (`crates/adi-windows/LICENSE`).
+- `crates/adi-windows` uses a locally authored PE loader and bounded Win64 API shim together with the `GPL-2.0-only` `os-findmy-e` ADI dispatcher framing (`crates/anisette/src/guest/commands.rs`) and shared guest allocator (`crates/adi-windows/LICENSE`).
 
 ## Protocol references
 

@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Allocation strategy adapted from os-findmy-e macOS-ADI-emulator/harness.py.
-use std::{collections::BTreeMap, fmt};
+use std::collections::BTreeMap;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("{}", self.as_str())]
 #[non_exhaustive]
 pub enum MemoryError {
     InvalidRange,
@@ -25,18 +26,17 @@ impl MemoryError {
     }
 }
 
-impl fmt::Display for MemoryError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl std::error::Error for MemoryError {}
-
 #[derive(Debug)]
 pub struct Heap {
+    // Free ranges are keyed by start and store the exclusive end.
     free: BTreeMap<u64, u64>,
-    used: BTreeMap<u64, u64>,
+    used: BTreeMap<u64, Allocation>,
+}
+
+#[derive(Debug)]
+struct Allocation {
+    end: u64,
+    size: u64,
 }
 impl Heap {
     /// Creates an allocator over a nonzero, nonempty guest address range.
@@ -44,11 +44,12 @@ impl Heap {
     /// # Errors
     /// Returns an error if the start is zero, the size is zero, or the range overflows `u64`.
     pub fn new(start: u64, size: u64) -> Result<Self, MemoryError> {
-        if start == 0 || size == 0 || start.checked_add(size).is_none() {
+        if start == 0 || size == 0 {
             return Err(MemoryError::InvalidRange);
         }
+        let end = start.checked_add(size).ok_or(MemoryError::InvalidRange)?;
         Ok(Self {
-            free: BTreeMap::from([(start, size)]),
+            free: BTreeMap::from([(start, end)]),
             used: BTreeMap::new(),
         })
     }
@@ -60,30 +61,34 @@ impl Heap {
         if !alignment.is_power_of_two() {
             return Err(MemoryError::InvalidAlignment);
         }
-        let size = size
+        let padded = size
             .max(32)
-            .checked_add(alignment - 1)
-            .ok_or(MemoryError::Overflow)?
-            & !(alignment - 1);
-        let chosen = self
+            .checked_next_multiple_of(alignment)
+            .ok_or(MemoryError::Overflow)?;
+        let (start, limit, address, end) = self
             .free
             .iter()
-            .find_map(|(&start, &len)| {
-                let address = start.checked_add(alignment - 1)? & !(alignment - 1);
-                let end = address.checked_add(size)?;
-                (end <= start.checked_add(len)?).then_some((start, len, address, end))
+            .find_map(|(&start, &limit)| {
+                let address = start.checked_next_multiple_of(alignment)?;
+                let end = address.checked_add(padded)?;
+                (end <= limit).then_some((start, limit, address, end))
             })
             .ok_or(MemoryError::Exhausted)?;
-        let (start, len, address, end) = chosen;
         self.free.remove(&start);
         if address > start {
-            self.free.insert(start, address - start);
+            self.free.insert(start, address);
         }
-        if end < start + len {
-            self.free.insert(end, start + len - end);
+        if end < limit {
+            self.free.insert(end, limit);
         }
-        self.used.insert(address, size);
+        self.used.insert(address, Allocation { end, size });
         Ok(address)
+    }
+
+    /// Returns the size requested by the guest, excluding allocator padding.
+    #[must_use]
+    pub fn requested_size(&self, address: u64) -> Option<u64> {
+        self.used.get(&address).map(|a| a.size)
     }
     /// Releases an allocation and coalesces adjacent free ranges; zero is a no-op.
     ///
@@ -93,23 +98,18 @@ impl Heap {
         if address == 0 {
             return Ok(());
         }
-        let mut len = self
+        let allocation = self
             .used
             .remove(&address)
             .ok_or(MemoryError::InvalidRelease)?;
-        let mut start = address;
-        if let Some((&a, &n)) = self.free.range(..address).next_back()
-            && a + n == address
+        let end = self.free.remove(&allocation.end).unwrap_or(allocation.end);
+        if let Some((_, prev)) = self.free.range_mut(..address).next_back()
+            && *prev == address
         {
-            self.free.remove(&a);
-            start = a;
-            len += n;
+            *prev = end;
+        } else {
+            self.free.insert(address, end);
         }
-        if let Some(&n) = self.free.get(&(start + len)) {
-            self.free.remove(&(start + len));
-            len += n;
-        }
-        self.free.insert(start, len);
         Ok(())
     }
 }
@@ -119,12 +119,9 @@ mod tests {
     use super::Heap;
     #[test]
     fn rejects_null_empty_and_overflowing_ranges() {
-        for (start, size) in [(0, 32), (1, 0), (u64::MAX, 1)] {
-            assert!(
-                Heap::new(start, size).is_err(),
-                "range {start:#x} + {size:#x}"
-            );
-        }
+        assert!(Heap::new(0, 32).is_err());
+        assert!(Heap::new(1, 0).is_err());
+        assert!(Heap::new(u64::MAX, 1).is_err());
         let mut heap = Heap::new(1, 64).unwrap();
         let address = heap.allocate(32, 1).unwrap();
         assert_ne!(address, 0);
@@ -142,9 +139,11 @@ mod tests {
         let a = h.allocate(64, 16).unwrap();
         let b = h.allocate(1, 4096).unwrap();
         assert_eq!(b, 0x2000);
+        assert_eq!(h.requested_size(b), Some(1));
         assert!(h.allocate(u64::MAX, 16).is_err());
         h.release(a).unwrap();
         h.release(b).unwrap();
+        assert_eq!(h.requested_size(b), None);
         assert_eq!(h.allocate(0x2000, 4096).unwrap(), 0x1000);
         assert!(h.allocate(1, 16).is_err());
         assert!(h.release(0x1001).is_err());

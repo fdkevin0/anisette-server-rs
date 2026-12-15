@@ -11,9 +11,10 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
-anisette = { path = "../anisette" }
-sha2.workspace = true
-goblin.workspace = true
+thiserror.workspace = true
+anisette = { path = "../anisette", features = ["unicorn-engine"] }
+# Goblin exposes its unified Elf parser only with both word sizes enabled.
+goblin = { workspace = true, features = ["elf32", "elf64", "endian_fd"] }
 unicorn-engine = { workspace = true, features = ["arch_aarch64"] }
 getrandom.workspace = true
 

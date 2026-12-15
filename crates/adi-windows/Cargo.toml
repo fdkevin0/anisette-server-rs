@@ -11,15 +11,14 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
-anisette = { path = "../anisette" }
-goblin.workspace = true
+thiserror.workspace = true
+anisette = { path = "../anisette", features = ["unicorn-engine"] }
+goblin = { workspace = true, features = ["pe64"] }
 sha2.workspace = true
 getrandom.workspace = true
 unicorn-engine = { workspace = true, features = ["arch_x86"] }
-
 base64.workspace = true
-serde.workspace = true
-serde_json.workspace = true
 
 [dev-dependencies]
+serde_json.workspace = true
 tempfile.workspace = true

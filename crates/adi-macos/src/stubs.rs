@@ -1,117 +1,64 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Adapted from os-findmy-e macOS-ADI-emulator/stubs.py; all paths remain virtual.
-use crate::{
-    Error,
-    runtime::{Cpu, argument as arg},
-};
+use crate::{Error, filesystem::MAX_FILE_BYTES, runtime::Cpu};
+use anisette::guest;
 pub(crate) fn cstr(cpu: &Cpu<'_>, address: u64) -> Result<String, Error> {
-    let mut data = Vec::new();
-    for i in 0..4096 {
-        let b = cpu.mem_read_as_vec(
-            address
-                .checked_add(i)
-                .ok_or(Error::Execution("string address overflow"))?,
-            1,
-        )?[0];
-        if b == 0 {
-            return String::from_utf8(data).map_err(|_| Error::Execution("invalid UTF-8 string"));
-        }
-        data.push(b);
-    }
-    Err(Error::Execution("unterminated guest string"))
+    let data = guest::cstr(cpu, address, 4096)?.ok_or("unterminated guest string")?;
+    String::from_utf8(data).map_err(|_| Error::Execution("invalid UTF-8 string"))
 }
-fn errno(cpu: &mut Cpu<'_>, code: i32) -> Result<u64, Error> {
-    let p = cpu.get_data().errno;
-    cpu.mem_write(p, &code.to_le_bytes())?;
-    Ok(u64::MAX)
-}
-pub(crate) fn call(cpu: &mut Cpu<'_>, name: &str) -> Result<Option<u64>, Error> {
-    let a = arg(cpu, 0)?;
-    let b = arg(cpu, 1)?;
-    let c = arg(cpu, 2)?;
+pub(crate) fn call(cpu: &mut Cpu<'_>, name: &str, [a, b, c]: [u64; 3]) -> Result<u64, Error> {
     let result = match name {
-        "error" => cpu.get_data().errno,
+        "error" => Ok(cpu.get_data().os.errno),
         "open" => {
             let path = cstr(cpu, a)?;
-            match cpu.get_data_mut().fs.open(path, b) {
-                Ok(fd) => fd,
-                Err(e) => errno(cpu, e)?,
-            }
+            cpu.get_data_mut().os.fs.open(path, b)
         }
-        "close" => match cpu.get_data_mut().fs.close(a) {
-            Ok(()) => 0,
-            Err(e) => errno(cpu, e)?,
-        },
-        "read" => match cpu
-            .get_data_mut()
-            .fs
-            .read(a, c.min(4 * 1024 * 1024) as usize)
-        {
-            Ok(bytes) => {
-                cpu.mem_write(b, &bytes)?;
-                bytes.len() as u64
+        "close" => cpu.get_data_mut().os.fs.close(a).map(|()| 0),
+        "read" => {
+            let count = c.min(4 * 1024 * 1024) as usize;
+            let bytes = cpu.get_data_mut().os.fs.read(a, count);
+            if let Ok(data) = &bytes {
+                cpu.mem_write(b, data)?;
             }
-            Err(e) => errno(cpu, e)?,
-        },
+            bytes.map(|data| data.len() as u64)
+        }
+        "write" if c > MAX_FILE_BYTES as u64 => Err(28),
         "write" => {
-            if c > 1024 * 1024 {
-                return Ok(Some(errno(cpu, 28)?));
-            }
             let bytes = cpu.mem_read_as_vec(b, c as usize)?;
-            match cpu.get_data_mut().fs.write(a, &bytes) {
-                Ok(n) => n as u64,
-                Err(e) => errno(cpu, e)?,
-            }
+            cpu.get_data_mut().os.fs.write(a, &bytes).map(|n| n as u64)
         }
-        "ftruncate" => {
-            let result = usize::try_from(b)
-                .map_err(|_| 28)
-                .and_then(|n| cpu.get_data_mut().fs.truncate(a, n));
-            match result {
-                Ok(()) => 0,
-                Err(e) => errno(cpu, e)?,
-            }
-        }
-        "lstat$INODE64" | "stat$INODE64" | "fstat$INODE64" => {
+        "ftruncate" => usize::try_from(b)
+            .map_err(|_| 28)
+            .and_then(|n| cpu.get_data_mut().os.fs.truncate(a, n))
+            .map(|()| 0),
+        "lstat$INODE64" | "fstat$INODE64" => {
             let stat = if name == "fstat$INODE64" {
-                cpu.get_data().fs.stat_fd(a)
+                cpu.get_data().os.fs.stat_fd(a)
             } else {
-                cpu.get_data().fs.stat(&cstr(cpu, a)?)
+                cpu.get_data().os.fs.stat(&cstr(cpu, a)?)
             };
-            match stat {
-                Ok(bytes) => {
-                    cpu.mem_write(b, &bytes)?;
-                    0
-                }
-                Err(e) => errno(cpu, e)?,
+            if let Ok(bytes) = &stat {
+                cpu.mem_write(b, bytes)?;
             }
+            stat.map(|_| 0)
         }
         "statfs$INODE64" => {
             let mut bytes = [0u8; 2168];
             bytes[..4].copy_from_slice(&0x1000003u32.to_le_bytes());
             cpu.mem_write(b, &bytes)?;
-            0
+            Ok(0)
         }
         "mkdir" => {
             let path = cstr(cpu, a)?;
-            match cpu.get_data_mut().fs.mkdir(path) {
-                Ok(()) => 0,
-                Err(e) => errno(cpu, e)?,
-            }
+            cpu.get_data_mut().os.fs.mkdir(path).map(|()| 0)
         }
         "unlink" => {
             let path = cstr(cpu, a)?;
-            match cpu.get_data_mut().fs.unlink(&path) {
-                Ok(()) => 0,
-                Err(e) => errno(cpu, e)?,
-            }
+            cpu.get_data_mut().os.fs.unlink(&path).map(|()| 0)
         }
         "chmod" => {
-            if cpu.get_data().fs.exists(&cstr(cpu, a)?) {
-                0
-            } else {
-                errno(cpu, 2)?
-            }
+            let path = cstr(cpu, a)?;
+            cpu.get_data().os.fs.exists(&path).then_some(0).ok_or(2)
         }
         "fchmod"
         | "fcntl"
@@ -119,13 +66,14 @@ pub(crate) fn call(cpu: &mut Cpu<'_>, name: &str) -> Result<Option<u64>, Error> 
         | "notify_post"
         | "CFErrorGetCode"
         | "CFErrorGetDomain"
-        | "CSBackupIsItemExcluded" => 0,
-        "CFFileSecuritySetMode" | "CSBackupSetItemExcluded" | "CFURLSetResourcePropertyForKey" => 1,
-        "NSVersionOfRunTimeLibrary" => 0x100000000,
+        | "CSBackupIsItemExcluded" => Ok(0),
+        "CFFileSecuritySetMode" | "CSBackupSetItemExcluded" | "CFURLSetResourcePropertyForKey" => {
+            Ok(1)
+        }
         "gethostuuid" => {
-            let uuid = cpu.get_data().host_uuid;
+            let uuid = cpu.get_data().os.host_uuid;
             cpu.mem_write(a, &uuid)?;
-            0
+            Ok(0)
         }
         "getenv" => {
             let name = cstr(cpu, a)?;
@@ -133,13 +81,13 @@ pub(crate) fn call(cpu: &mut Cpu<'_>, name: &str) -> Result<Option<u64>, Error> 
                 "HOME" => "/Users/aditest\0",
                 "USER" => "aditest\0",
                 "TMPDIR" => "/tmp/\0",
-                _ => return Ok(Some(0)),
+                _ => return Ok(0),
             };
-            let p = cpu.get_data_mut().scratch(value.len() as u64)?;
+            let p = cpu.get_data_mut().os.arena.scratch(value.len() as u64)?;
             cpu.mem_write(p, value.as_bytes())?;
-            p
+            Ok(p)
         }
-        _ => return Ok(None),
+        _ => return Err(Error::UnsupportedImport(name.to_owned())),
     };
-    Ok(Some(result))
+    guest::syscall(cpu, cpu.get_data().os.errno, result)
 }

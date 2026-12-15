@@ -165,12 +165,12 @@ fn canonical_uuid_roundtrip_rejects_malformed_separators_and_unicode() {
     let id = Identifier::from_bytes([0xab; 16]);
     assert!(Identifier::from_uuid(&id.uuid()).unwrap() == id);
     assert!(Identifier::from_uuid(&id.uuid().to_ascii_lowercase()).unwrap() == id);
-    for invalid in [
-        "",
-        "abababababab-abab-abab-abab-abababab",
-        "ZZZZZZZZ-ZZZZ-ZZZZ-ZZZZ-ZZZZZZZZZZZZ",
-        "éééééééé-éééé-éééé-éééé-éééééééééééé",
-    ] {
-        assert!(Identifier::from_uuid(invalid).is_err());
-    }
+    let reject = |value| assert!(Identifier::from_uuid(value).is_err());
+    reject("");
+    reject("abababababab-abab-abab-abab-abababab");
+    reject("abababababababababababababababab");
+    reject("{abababab-abab-abab-abab-abababababab}");
+    reject("urn:uuid:abababab-abab-abab-abab-abababababab");
+    reject("ZZZZZZZZ-ZZZZ-ZZZZ-ZZZZ-ZZZZZZZZZZZZ");
+    reject("éééééééé-éééé-éééé-éééé-éééééééééééé");
 }

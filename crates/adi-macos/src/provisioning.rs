@@ -22,18 +22,15 @@ pub fn provision(binary: &Binary, identifier: [u8; 16]) -> Result<Runtime> {
         },
     )?;
     let (cpim, session) = runtime.start_provisioning(DSID, &spim)?;
-    let result = (|| -> Result<u64> {
-        let finish = exchange.finish(&cpim)?;
-        runtime.finish_provisioning(session, &finish.ptm, &finish.tk)?;
-        Ok(finish.routing)
-    })();
-    let routing = match result {
-        Ok(routing) => routing,
-        Err(error) => {
+    let routing = exchange
+        .finish(&cpim)
+        .and_then(|finish| {
+            runtime.finish_provisioning(session, &finish.ptm, &finish.tk)?;
+            Ok(finish.routing)
+        })
+        .inspect_err(|_| {
             let _ = runtime.cancel_provisioning(session);
-            return Err(error);
-        }
-    };
+        })?;
     runtime.set_routing(DSID, routing)?;
     if !runtime.is_machine_provisioned(DSID)? {
         return Err("device is not provisioned".into());
