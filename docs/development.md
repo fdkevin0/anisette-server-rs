@@ -71,11 +71,45 @@ GitHub Actions (`.github/workflows/ci.yml`) runs formatting, Clippy, offline uni
 
 | Crate | Responsibility |
 | --- | --- |
-| `anisette` | Shared V1/V3 protocol types, ADI wire constants, provisioning session state machine, Apple HTTPS client, and guest heap allocator |
-| `adi-android` | Pinned Android ELF loader, ARM64 Unicorn runtime, ADI operations, and APK importer |
-| `adi-macos` | Pinned Mach-O loader, `x86_64` Unicorn runtime, CoreFoundation/XPC stubs, and macOS state snapshot |
-| `adi-windows` | Pinned PE loader, `x86_64` Unicorn runtime, Win32 API subset, Windows state snapshot, and iTunes installer extractor |
+| `anisette` | V1/V3 protocol, provisioning sessions, Apple HTTPS client, binary verification, guest heap and execution |
+| `adi-android` | ELF loader, ARM64 calling convention, StoreServices exports, virtual state file and APK importer |
+| `adi-macos` | Mach-O loader, `x86_64` daemon, CoreFoundation/XPC stubs and macOS state snapshot |
+| `adi-windows` | PE loader, Win64 calling convention, Win32 API subset, Windows state snapshot and iTunes installer extractor |
 | `anisette-server` | CLI, Hyper HTTP/WebSocket server, bounded worker pools, and private V1 identity persistence |
+
+The three backends enable the optional `unicorn-engine` feature of `anisette`. The shared `guest` module maps memory, binds imports and enforces execution limits. Android and Windows share native ADI commands. The macOS daemon exchanges messages through XPC. Protocol-only users can omit Unicorn.
+
+### Emulator boundaries
+
+`Assets` holds verified images shared across workers. Each `Device` owns one runtime and its pending provisioning handle. A successful native finish consumes the handle before routing or state export. Cancellation takes the handle once, including on disconnect. The V1 worker publishes its request queue only after the device is ready and saves state before returning headers.
+
+For the [pinned builds](compatibility.md), we traced the three HTTP restart and standard V3 tests plus the cancellation test. To repeat the measurement, count distinct symbols in the `guest::bind` hook by `guest::invoke` phase. Exclude arguments and results from logs. Startup includes native initialization and the macOS listener. A function can occur in both phases.
+
+| Guest | Implemented | Observed | At startup | After startup | Only at startup |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Android | 26 | 20 | 9 | 15 | 5 |
+| macOS | 90 | 80 | 35 | 60 | 20 |
+| Windows | 77 | 60 | 45 | 38 | 22 |
+
+All implemented names occur in the corresponding binaries' import tables, including the 17 Windows functions absent from this trace. Check error and cleanup paths before removing any handler. We checked the Windows conversion routines against all 256 byte values using the [Windows-1252 index](https://encoding.spec.whatwg.org/index-windows-1252.txt).
+
+The pinned macOS executable exports only `__mh_execute_header`. Keep ADI framing separate from [XPC](https://developer.apple.com/documentation/XPC) message delivery and restore the daemon's boot objects even on failure. Goblin 0.10.7 matched all 131 bindings in this image but missed the weak binding in the [weak and lazy stream test](../crates/adi-macos/src/macho.rs).
+
+For all four images, a precomputed load plan with 7,135 relocations and bindings took 352,770 bytes of JSON. A 3,223-byte version holding only table offsets still required the ELF, PE and Mach-O interpreters. Include the generator and validation code when comparing alternatives.
+
+### Guest reset experiment
+
+The server creates a separate VM per device. In a local profile, guest execution inside `emu_start` accounted for 93–96% of startup time after subtracting host hooks. An offline prototype kept the engine warm, restored the CPU to its state before the first guest instruction, compared all 4 KiB pages against the initial image, rewrote changed pages and rebuilt the Rust heap and OS state.
+
+| Empty device startup and first state query | Fresh VM (ms) | Restored pages (ms) | Restored pages with translation cache flushed (ms) |
+| --- | ---: | ---: | ---: |
+| Android | 52.27 | 14.64 | 51.12 |
+| macOS | 43.05 | 16.23 | 42.04 |
+| Windows | 23.37 | 3.24 | 22.69 |
+
+These are medians of five runs of 16 synthetic devices per mode on Linux x86-64 in release mode. Each process ran one untimed warm-up. The timings exclude image parsing, checkpoint creation, teardown and network I/O. Flushing translated code on every reset erased most of the speedup. In separate 2,048-cycle macOS runs, flushing every 64 resets reduced peak RSS from 136.6 to 26.3 MiB.
+
+[Unicorn context restore](https://docs.rs/unicorn-engine/2.1.5/unicorn_engine/struct.Unicorn.html#method.context_restore) left Rust heap metadata, virtual files, TLS slots and fault status intact in a Windows control. With CPU and memory snapshots, all three backends reported regions with unreadable endpoints after the first restore. The explicit page reset passed full byte and mapping checks for 2,048 cycles per backend. Isolation between provisioned devices remains unverified.
 
 ## Lint policy
 
