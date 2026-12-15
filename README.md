@@ -12,7 +12,7 @@ docker run --rm -p 127.0.0.1:6969:6969 \
   ghcr.io/fdkevin0/anisette-server-rs:latest --backend android
 ```
 
-First startup provisions a device identity with Apple (`https://gsa.apple.com`) and persists it in `/data`. Keep the named volume across restarts to reuse the provisioned identity.
+On first startup the server contacts [Apple's provisioning endpoints](docs/operations.md#provisioning-tls-settings) and saves the device identity in `/data`. Keep the named volume across restarts to reuse it.
 
 Verify the running server:
 
