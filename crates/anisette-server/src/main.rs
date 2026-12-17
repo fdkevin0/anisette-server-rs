@@ -6,12 +6,7 @@ mod live_tests;
 mod store;
 use backend::Backend;
 use clap::Parser;
-use std::{
-    net::SocketAddr,
-    path::{Path, PathBuf},
-    process::ExitCode,
-    sync::Arc,
-};
+use std::{net::SocketAddr, path::PathBuf, process::ExitCode, sync::Arc};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -23,25 +18,25 @@ struct Args {
     backend: Backend,
     #[arg(long, env = "ANISETTE_LISTEN", default_value = "127.0.0.1:6969")]
     listen: SocketAddr,
-    /// Override the backend's bundled binary path under /assets; never downloaded at startup.
+    /// Override the selected backend's binary path; never downloaded at startup.
     #[arg(long)]
     binary: Option<PathBuf>,
     #[arg(long, env = "ANISETTE_STATE_DIR", default_value = "data")]
     state_dir: PathBuf,
     /// Disable stateful V1 `/` endpoints and run stateless V3 endpoints only.
-    #[arg(long, env = "ANISETTE_V3_ONLY")]
+    #[arg(
+        long,
+        env = "ANISETTE_V3_ONLY",
+        action = clap::ArgAction::Set,
+        num_args = 0..=1,
+        default_missing_value = "true",
+        default_value_t = false,
+        value_parser = clap::builder::BoolishValueParser::new(),
+    )]
     v3_only: bool,
     /// Verify the backend binary files and exit without network or state access.
     #[arg(long)]
     check: bool,
-}
-
-impl Args {
-    fn binary_path(&self) -> &Path {
-        self.binary
-            .as_deref()
-            .unwrap_or_else(|| self.backend.default_binary_path())
-    }
 }
 
 fn main() -> ExitCode {
@@ -56,13 +51,18 @@ fn main() -> ExitCode {
 }
 
 fn run(args: Args) -> anisette::provisioning::Result<()> {
-    let config = config::RuntimeConfig::from_env()?;
-    let path = args.binary_path();
-    let assets = Arc::new(args.backend.load(path)?);
     if args.check {
+        let path = config::resolve_binary_path(args.backend, args.binary.as_deref())?;
+        args.backend.load(&path)?;
         println!("{} backend binaries verified", args.backend.name());
         return Ok(());
     }
+    let cli_binary = args.binary.as_deref().map(|path| (args.backend, path));
+    let config = config::RuntimeConfig::from_env(cli_binary)?;
+    let assets = Arc::new(
+        args.backend
+            .load(config.backend(args.backend).binary_path())?,
+    );
     let registry = if args.v3_only {
         backend::Registry::start_v3_only(assets, config)
     } else {
@@ -91,8 +91,9 @@ async fn shutdown_signal() {
 
 #[cfg(test)]
 mod tests {
-    use super::{Args, Backend, Path, SocketAddr};
+    use super::{Args, Backend, SocketAddr, config};
     use clap::{CommandFactory, FromArgMatches};
+    use std::path::Path;
 
     fn parse(extra: &[&str]) -> Result<Args, clap::Error> {
         // Strip env bindings on Args so ambient ANISETTE_* variables cannot leak into unit tests.
@@ -106,13 +107,17 @@ mod tests {
 
     #[test]
     fn backend_selects_bundled_binary_unless_overridden() {
+        let resolve = |args: &Args| {
+            config::resolve_binary_path_from(args.backend, args.binary.as_deref(), |_| None)
+                .unwrap()
+        };
         let args = parse(&[]).unwrap();
         assert_eq!(args.backend, Backend::Android);
-        assert_eq!(args.binary_path(), Path::new("/assets"));
+        assert_eq!(resolve(&args), Path::new("/assets"));
 
         let check = |backend, binary| {
             let args = parse(&["--backend", backend]).unwrap();
-            assert_eq!(args.binary_path(), Path::new(binary));
+            assert_eq!(resolve(&args), Path::new(binary));
             let args = parse(&[
                 "--backend",
                 backend,
@@ -124,7 +129,7 @@ mod tests {
                 "/custom/state",
             ])
             .unwrap();
-            assert_eq!(args.binary_path(), Path::new("/custom/binary"));
+            assert_eq!(resolve(&args), Path::new("/custom/binary"));
             assert_eq!(args.listen, "127.0.0.1:7000".parse::<SocketAddr>().unwrap());
             assert_eq!(args.state_dir, Path::new("/custom/state"));
         };
@@ -178,7 +183,18 @@ mod tests {
         assert!(parse(&["--check"]).unwrap().check);
         assert!(!parse(&[]).unwrap().check);
         assert!(parse(&["--v3-only"]).unwrap().v3_only);
+        let bare_before_flag = parse(&["--v3-only", "--backend", "macos"]).unwrap();
+        assert!(bare_before_flag.v3_only);
+        assert_eq!(bare_before_flag.backend, Backend::Macos);
+        assert!(parse(&["--v3-only=true"]).unwrap().v3_only);
+        assert!(!parse(&["--v3-only=false"]).unwrap().v3_only);
+        assert!(parse(&["--v3-only=1"]).unwrap().v3_only);
+        assert!(!parse(&["--v3-only=0"]).unwrap().v3_only);
+        assert!(parse(&["--v3-only=yes"]).unwrap().v3_only);
+        assert!(!parse(&["--v3-only=no"]).unwrap().v3_only);
         assert!(!parse(&[]).unwrap().v3_only);
+        assert!(parse(&["--v3-only=maybe"]).is_err());
+        assert!(parse(&["--v3-only="]).is_err());
         assert!(parse(&["--backend", "fake"]).is_err());
         assert!(parse(&["--listen", "bad-address", "--state-dir", "data"]).is_err());
     }

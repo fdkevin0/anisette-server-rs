@@ -35,6 +35,14 @@ impl Backend {
         }
     }
 
+    pub const fn binary_env_var(self) -> &'static str {
+        match self {
+            Self::Android => "ANISETTE_ANDROID_LIBS",
+            Self::Macos => "ANISETTE_MACOS_BINARY",
+            Self::Windows => "ANISETTE_WINDOWS_BINARY",
+        }
+    }
+
     pub fn default_binary_path(self) -> &'static Path {
         Path::new(match self {
             Self::Android => "/assets",
@@ -128,8 +136,11 @@ impl Registry {
     }
 
     fn assets(&self, backend: Backend) -> provisioning::Result<&Arc<Assets>> {
-        self.assets[backend as usize]
-            .get_or_try_init(|| backend.load(backend.default_binary_path()).map(Arc::new))
+        self.assets[backend as usize].get_or_try_init(|| {
+            backend
+                .load(self.config.backend(backend).binary_path())
+                .map(Arc::new)
+        })
     }
 
     pub fn v3_device(
@@ -184,15 +195,6 @@ impl Registry {
     }
 }
 
-fn v1_state_dir(state_dir: &Path, default: Backend, backend: Backend) -> PathBuf {
-    let sub_dir = state_dir.join(backend.name());
-    if backend == default && !sub_dir.join("identity.json").exists() {
-        state_dir.to_path_buf()
-    } else {
-        sub_dir
-    }
-}
-
 type V1Sender = Sender<oneshot::Sender<Value>>;
 struct V1Worker {
     sender: V1Sender,
@@ -206,8 +208,7 @@ impl V1Worker {
     ) -> provisioning::Result<Self> {
         let assets = registry.assets(backend)?.clone();
         let config = registry.config.clone();
-        let dir = v1_state_dir(state_dir, registry.default, backend);
-        let store = Store::open(&dir, backend.name())?;
+        let store = Store::open_backend(state_dir, backend.name())?;
         let (ready, startup) = mpsc::sync_channel(1);
         let join = thread::Builder::new()
             .name(format!("adi-v1-{}", backend.name()))
@@ -524,7 +525,7 @@ mod tests {
     use super::Store;
     use super::{
         Assets, Backend, HeaderIdentity, Identifier, ProvisioningContext, Registry, RuntimeConfig,
-        provisioning, resolve_routing, v1_state_dir,
+        provisioning, resolve_routing,
     };
     use crate::live_tests::{android_assets, macos_assets, windows_assets};
 
@@ -667,28 +668,16 @@ mod tests {
     }
 
     #[test]
-    fn v1_state_dir_preserves_root_for_default_and_isolates_other_backends() {
+    fn registry_loads_non_default_backend_from_configured_binary_path() {
         let root = tempfile::tempdir().unwrap();
-        let state = root.path();
-        assert_eq!(
-            v1_state_dir(state, Backend::Android, Backend::Android),
-            state
-        );
-        assert_eq!(
-            v1_state_dir(state, Backend::Android, Backend::Macos),
-            state.join("macos")
-        );
-        assert_eq!(
-            v1_state_dir(state, Backend::Android, Backend::Windows),
-            state.join("windows")
-        );
-        let android_sub = state.join("android");
-        std::fs::create_dir_all(&android_sub).unwrap();
-        std::fs::write(android_sub.join("identity.json"), "{}").unwrap();
-        assert_eq!(
-            v1_state_dir(state, Backend::Android, Backend::Android),
-            android_sub
-        );
+        let fake_dll = root.path().join("CoreADI.dll");
+        std::fs::write(&fake_dll, b"not a valid windows binary").unwrap();
+        let config =
+            RuntimeConfig::from_pairs([("ANISETTE_WINDOWS_BINARY", fake_dll.to_str().unwrap())])
+                .unwrap();
+        let registry = Registry::new_v3_only(Backend::Android, config);
+        let error = registry.assets(Backend::Windows).err().unwrap();
+        assert_eq!(error.to_string(), "unrecognized Windows binary");
     }
     #[test]
     #[ignore = "requires ANISETTE_MACOS_BINARY, Apple network and permitted Unicorn JIT"]

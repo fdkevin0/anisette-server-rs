@@ -9,7 +9,7 @@ Published multi-architecture images (`linux/amd64` and `linux/arm64`) are availa
 ```sh
 docker run --rm -p 127.0.0.1:6969:6969 \
   --mount type=volume,src=anisette-android-data,dst=/data \
-  ghcr.io/fdkevin0/anisette-server-rs:latest --backend android
+  ghcr.io/fdkevin0/anisette-server-rs:latest
 ```
 
 On first startup the server contacts [Apple's provisioning endpoints](docs/operations.md#provisioning-tls-settings) and saves the device identity in `/data`. Keep the named volume across restarts to reuse it. For stateless V3-only deployments without `/data` or server-side Apple provisioning, pass `--v3-only` (or set `ANISETTE_V3_ONLY=true`); see [Stateless V3-only mode and Render deployment](docs/operations.md#stateless-v3-only-mode-and-render-deployment) and [`render.yaml`](render.yaml).

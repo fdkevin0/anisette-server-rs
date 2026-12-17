@@ -5,7 +5,7 @@ use base64::{display::Base64Display, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use std::{
     borrow::Cow,
-    fs::{File, OpenOptions},
+    fs::{File, Metadata, OpenOptions},
     io::{self, Read},
     path::{Path, PathBuf},
 };
@@ -71,9 +71,28 @@ fn private(metadata: &fs::Metadata) -> bool {
     metadata.uid() == uid && metadata.mode() & 0o077 == 0
 }
 
+#[cfg(unix)]
+fn ensure_private_dir(path: &Path) -> io::Result<PathBuf> {
+    // Strip trailing slashes so POSIX lstat inspects the final path component itself.
+    let path = path.components().as_path();
+    match fs::DirBuilder::new().mode(0o700).create(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e),
+    }
+    let metadata = fs::symlink_metadata(path)?;
+    // The private directory prevents another user replacing files between checks.
+    if !metadata.is_dir() || !private(&metadata) {
+        return Err(io::Error::other(
+            "state directory must be owned by this user and mode 0700",
+        ));
+    }
+    path.canonicalize()
+}
+
 impl Store {
     #[cfg(not(unix))]
-    pub fn open(_: &Path, _: &'static str) -> io::Result<Self> {
+    pub fn open_backend(_: &Path, _: &'static str) -> io::Result<Self> {
         Err(io::Error::other(
             "private state storage is not implemented on this host",
         ))
@@ -81,21 +100,7 @@ impl Store {
 
     #[cfg(unix)]
     pub fn open(path: &Path, backend: &'static str) -> io::Result<Self> {
-        // Strip trailing slashes so POSIX lstat inspects the final path component itself.
-        let path = path.components().as_path();
-        match fs::DirBuilder::new().mode(0o700).create(path) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(e),
-        }
-        let metadata = fs::symlink_metadata(path)?;
-        // The private directory prevents another user replacing files between checks.
-        if !metadata.is_dir() || !private(&metadata) {
-            return Err(io::Error::other(
-                "state directory must be owned by this user and mode 0700",
-            ));
-        }
-        let directory = path.canonicalize()?;
+        let directory = ensure_private_dir(path)?;
         let lock = OpenOptions::new()
             .read(true)
             .write(true)
@@ -104,7 +109,11 @@ impl Store {
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(directory.join("identity.lock"))?;
-        Self::check_file(&lock)?;
+        if Self::check_file(&lock)?.nlink() != 1 {
+            return Err(io::Error::other(
+                "state file must be private, owned, and have one link",
+            ));
+        }
         lock.try_lock()
             .map_err(|_| io::Error::other("state directory already in use or cannot be locked"))?;
         Ok(Self {
@@ -114,36 +123,68 @@ impl Store {
         })
     }
 
-    fn check_file(file: &File) -> io::Result<u64> {
-        let metadata = file.metadata()?;
-        if !metadata.is_file() {
-            return Err(io::Error::other("state must be a regular file"));
+    #[cfg(unix)]
+    pub fn open_backend(state_dir: &Path, backend: &'static str) -> io::Result<Self> {
+        let root = ensure_private_dir(state_dir)?;
+        let subdir = root.join(backend);
+        match fs::symlink_metadata(subdir.join("identity.json")) {
+            Ok(_) => return Self::open(&subdir, backend),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
         }
-        #[cfg(unix)]
-        if !private(&metadata) || metadata.nlink() != 1 {
-            return Err(io::Error::other(
-                "state file must be private, owned, and have one link",
-            ));
+        if let Some(bytes) = Self::read_record(&root.join("identity.json"))? {
+            let record: Record<'_, serde::de::IgnoredAny, serde::de::IgnoredAny> =
+                serde_json::from_slice(&bytes)
+                    .map_err(|_| io::Error::other("invalid state record"))?;
+            if record.version != 1
+                || !matches!(record.backend.as_ref(), "android" | "macos" | "windows")
+            {
+                return Err(io::Error::other("state backend/version mismatch"));
+            }
+            if record.backend == backend {
+                return Self::open(&root, backend);
+            }
         }
-        Ok(metadata.len())
+        Self::open(&subdir, backend)
     }
 
-    pub fn load(&self) -> io::Result<Option<LoadedState>> {
+    fn read_record(path: &Path) -> io::Result<Option<Vec<u8>>> {
         let mut options = OpenOptions::new();
         options.read(true);
         #[cfg(unix)]
         options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-        let file = match options.open(self.directory.join("identity.json")) {
+        let file = match options.open(path) {
             Ok(f) => f,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e),
         };
-        let size = Self::check_file(&file)?;
+        let size = Self::check_file(&file)?.len();
         let mut bytes = Vec::with_capacity(size.min(MAX_RECORD) as usize + 1);
         file.take(MAX_RECORD + 1).read_to_end(&mut bytes)?;
         if bytes.len() as u64 > MAX_RECORD {
             return Err(io::Error::other("state too large"));
         }
+        Ok(Some(bytes))
+    }
+
+    fn check_file(file: &File) -> io::Result<Metadata> {
+        let metadata = file.metadata()?;
+        if !metadata.is_file() {
+            return Err(io::Error::other("state must be a regular file"));
+        }
+        #[cfg(unix)]
+        if !private(&metadata) || metadata.nlink() > 1 {
+            return Err(io::Error::other(
+                "state file must be private, owned, and have one link",
+            ));
+        }
+        Ok(metadata)
+    }
+
+    pub fn load(&self) -> io::Result<Option<LoadedState>> {
+        let Some(bytes) = Self::read_record(&self.directory.join("identity.json"))? else {
+            return Ok(None);
+        };
         #[derive(Deserialize)]
         struct Encoded<'a>(#[serde(borrow)] Cow<'a, str>);
 
@@ -335,5 +376,140 @@ mod tests {
         );
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
         assert!(Store::open(&path, "macos").is_err());
+    }
+
+    #[test]
+    fn open_backend_uses_subdirectory_for_fresh_state() {
+        let root = tempfile::tempdir().unwrap();
+        let state_dir = root.path().join("state");
+        let store = Store::open_backend(&state_dir, "macos").unwrap();
+        assert!(store.load().unwrap().is_none());
+        store.save([7; 16], b"fresh", &headers()).unwrap();
+        assert!(!state_dir.join("identity.json").exists());
+        assert!(state_dir.join("macos").join("identity.json").exists());
+        drop(store);
+
+        let reopened = Store::open_backend(&state_dir, "macos").unwrap();
+        assert_eq!(
+            reopened.load().unwrap().unwrap(),
+            ([7; 16], b"fresh".to_vec(), headers())
+        );
+    }
+
+    #[test]
+    fn open_backend_falls_back_to_legacy_root_when_backend_matches() {
+        let root = tempfile::tempdir().unwrap();
+        let state_dir = root.path().join("state");
+        let legacy = Store::open(&state_dir, "macos").unwrap();
+        legacy.save([7; 16], b"legacy", &headers()).unwrap();
+        drop(legacy);
+
+        let store = Store::open_backend(&state_dir, "macos").unwrap();
+        assert_eq!(
+            store.load().unwrap().unwrap(),
+            ([7; 16], b"legacy".to_vec(), headers())
+        );
+        assert!(!state_dir.join("macos").exists());
+    }
+
+    #[test]
+    fn open_backend_isolates_non_matching_backend_from_legacy_root() {
+        let root = tempfile::tempdir().unwrap();
+        let state_dir = root.path().join("state");
+        let legacy = Store::open(&state_dir, "macos").unwrap();
+        legacy.save([7; 16], b"macos-legacy", &headers()).unwrap();
+        drop(legacy);
+
+        let android = Store::open_backend(&state_dir, "android").unwrap();
+        assert!(android.load().unwrap().is_none());
+        android.save([8; 16], b"android-sub", &headers()).unwrap();
+        assert!(state_dir.join("android").join("identity.json").exists());
+        drop(android);
+
+        let macos = Store::open_backend(&state_dir, "macos").unwrap();
+        assert_eq!(
+            macos.load().unwrap().unwrap(),
+            ([7; 16], b"macos-legacy".to_vec(), headers())
+        );
+    }
+
+    #[test]
+    fn open_backend_prefers_subdirectory_when_both_exist() {
+        let root = tempfile::tempdir().unwrap();
+        let state_dir = root.path().join("state");
+        let legacy = Store::open(&state_dir, "macos").unwrap();
+        legacy.save([7; 16], b"legacy", &headers()).unwrap();
+        drop(legacy);
+        let sub = Store::open(&state_dir.join("macos"), "macos").unwrap();
+        sub.save([8; 16], b"canonical", &headers()).unwrap();
+        drop(sub);
+
+        let store = Store::open_backend(&state_dir, "macos").unwrap();
+        assert_eq!(
+            store.load().unwrap().unwrap(),
+            ([8; 16], b"canonical".to_vec(), headers())
+        );
+    }
+
+    #[test]
+    fn open_backend_fails_closed_on_corrupted_or_insecure_legacy_root() {
+        let root = tempfile::tempdir().unwrap();
+        let state_dir = root.path().join("state");
+        let legacy = Store::open(&state_dir, "macos").unwrap();
+        legacy.save([7; 16], b"legacy", &headers()).unwrap();
+        drop(legacy);
+
+        let legacy_file = state_dir.join("identity.json");
+        let valid_legacy = fs::read(&legacy_file).unwrap();
+        let typo_legacy = String::from_utf8(valid_legacy.clone())
+            .unwrap()
+            .replace("\"macos\"", "\"maco\"");
+        fs::write(&legacy_file, typo_legacy).unwrap();
+        assert_eq!(
+            Store::open_backend(&state_dir, "macos")
+                .unwrap_err()
+                .to_string(),
+            "state backend/version mismatch"
+        );
+        assert_eq!(
+            Store::open_backend(&state_dir, "android")
+                .unwrap_err()
+                .to_string(),
+            "state backend/version mismatch"
+        );
+
+        fs::write(&legacy_file, br#"{"backend":"macos"}"#).unwrap();
+        assert_eq!(
+            Store::open_backend(&state_dir, "macos")
+                .unwrap_err()
+                .to_string(),
+            "invalid state record"
+        );
+        assert_eq!(
+            Store::open_backend(&state_dir, "android")
+                .unwrap_err()
+                .to_string(),
+            "invalid state record"
+        );
+
+        fs::write(&legacy_file, &valid_legacy).unwrap();
+        let sub = Store::open(&state_dir.join("macos"), "macos").unwrap();
+        drop(sub);
+        symlink(
+            root.path().join("absent"),
+            state_dir.join("macos").join("identity.json"),
+        )
+        .unwrap();
+        let dangling_store = Store::open_backend(&state_dir, "macos").unwrap();
+        assert!(dangling_store.load().is_err());
+        drop(dangling_store);
+        fs::remove_file(state_dir.join("macos").join("identity.json")).unwrap();
+
+        fs::set_permissions(&legacy_file, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(Store::open_backend(&state_dir, "macos").is_err());
+
+        fs::remove_file(&legacy_file).unwrap();
+        symlink(root.path().join("absent"), &legacy_file).unwrap();
+        assert!(Store::open_backend(&state_dir, "macos").is_err());
     }
 }

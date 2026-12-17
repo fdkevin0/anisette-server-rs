@@ -13,7 +13,7 @@ docker run --rm --name anisette-macos -p 127.0.0.1:6969:6969 \
   ghcr.io/fdkevin0/anisette-server-rs:latest --backend macos
 ```
 
-Use `--backend android`, `--backend macos`, or `--backend windows` to set the default backend at startup, or pass `?backend=android|macos|windows` on individual API requests. The default backend stores its V1 state at `/data/identity.json`, while any non-default V1 backend requested via `?backend=` is initialized lazily on first request under `/data/<backend>/identity.json`. Do not share a state volume across concurrent container instances.
+Use `--backend android`, `--backend macos`, or `--backend windows` (or `ANISETTE_BACKEND`) to set the default backend at startup, or pass `?backend=android|macos|windows` on individual API requests. Each V1 backend stores its state at `/data/<backend>/identity.json` (initialized lazily on first request for non-default backends), with automatic fallback to a legacy root `/data/identity.json` when its recorded `backend` matches. Do not share a state volume across concurrent container instances.
 
 ## Running locally
 
@@ -26,7 +26,7 @@ cargo run --release -p anisette-server -- --backend android \
   --binary ./assets/local/android-4.9.6 --state-dir ./data
 ```
 
-For macOS ADI, pass `--backend macos --binary ./assets/local/CoreADI-26.x86_64`; for Windows ADI, pass `--backend windows --binary ./assets/local/CoreADI.dll`. Private state storage requires a Unix host (`0700` directory and `0600` file permissions).
+For macOS ADI, pass `--backend macos --binary ./assets/local/CoreADI-26.x86_64`; for Windows ADI, pass `--backend windows --binary ./assets/local/CoreADI.dll`. To enable multi-backend `?backend=` switching outside Docker, set `ANISETTE_ANDROID_LIBS`, `ANISETTE_MACOS_BINARY`, and `ANISETTE_WINDOWS_BINARY`. Private V1 state storage requires a Unix host (`0700` directory and `0600` file permissions); `--v3-only` does not access state storage.
 
 ## Configuration
 
@@ -35,10 +35,14 @@ For macOS ADI, pass `--backend macos --binary ./assets/local/CoreADI-26.x86_64`;
 | Backend | `--backend` / `ANISETTE_BACKEND` | `android` | `android` |
 | Listener | `--listen` / `ANISETTE_LISTEN` | `127.0.0.1:6969` | `0.0.0.0:6969` |
 | State directory | `--state-dir` / `ANISETTE_STATE_DIR` | `data` | `/data` |
-| V3-only mode | `--v3-only` / `ANISETTE_V3_ONLY` | `false` | `false` |
-| Binary override | `--binary` | Backend path below | Backend path below |
+| V3-only mode | `--v3-only[=<bool>]` / `ANISETTE_V3_ONLY` | `false` | `false` |
+| Binary override (startup backend) | `--binary` | Selected backend env var or compiled path | Selected backend env var or compiled path |
+| Android binary path | `ANISETTE_ANDROID_LIBS` | `/assets` | `/assets` |
+| macOS binary path | `ANISETTE_MACOS_BINARY` | `/assets/CoreADI-26.x86_64` | `/assets/CoreADI-26.x86_64` |
+| Windows binary path | `ANISETTE_WINDOWS_BINARY` | `/assets/CoreADI.dll` | `/assets/CoreADI.dll` |
+| Offline binary check | `--check` | `false` | `false` |
 
-CLI arguments override environment variables. `--binary` overrides the binary path for the startup `--backend`; default binary paths (also used when loading non-default backends via `?backend=`) are `/assets` for Android, `/assets/CoreADI-26.x86_64` for macOS, and `/assets/CoreADI.dll` for Windows.
+CLI arguments override environment variables. `--binary` overrides only the startup `--backend`; per-backend paths from `ANISETTE_ANDROID_LIBS`, `ANISETTE_MACOS_BINARY`, and `ANISETTE_WINDOWS_BINARY` apply to both startup and lazy `?backend=` loading. `--v3-only` and `ANISETTE_V3_ONLY` accept boolish values (`true`/`false`, `1`/`0`, `yes`/`no`, `on`/`off`), and `--v3-only=false` overrides `ANISETTE_V3_ONLY=true`. Empty environment variable values (`""`) fail closed rather than falling back to defaults. Bare `PORT` is ignored; set `ANISETTE_LISTEN=0.0.0.0:<port>` (or `--listen`) explicitly.
 
 Keep the published host port bound to `127.0.0.1` for local use. Public deployments should run behind a reverse proxy with TLS and access control.
 
@@ -68,7 +72,7 @@ V1, `/v3/client_info` and server-side Apple provisioning use the same profile. V
 
 ### Stateless V3-only mode and Render deployment
 
-Pass `--v3-only` (or set `ANISETTE_V3_ONLY=true`) to run without V1 state:
+Pass `--v3-only` (or set `ANISETTE_V3_ONLY=true` / `1`; pass `--v3-only=false` to override the environment variable) to run without V1 state:
 
 - All requests to `/` return `404 Not Found`.
 - Startup skips opening `--state-dir` and does not contact Apple for V1 device provisioning, while `/v3/client_info`, `/v3/get_headers`, and `/v3/provisioning_session` remain available for all backends.
@@ -78,16 +82,16 @@ The repository includes a [Render Blueprint](../render.yaml) that deploys `ghcr.
 
 ### Docker Compose
 
-Keep a separate data volume for each default backend. To update a running macOS service, use its existing volume name, change only the settings you want to pin, and run `docker compose up -d`. Restart native processes after changing the environment.
+To update a running macOS service, keep its existing volume name, change only the settings you want to pin, and run `docker compose up -d`. Restart native processes after changing the environment.
 
 ```yaml
 services:
   anisette:
     image: ghcr.io/fdkevin0/anisette-server-rs:latest
-    command: ["--backend", "macos"]
     ports: ["127.0.0.1:6969:6969"]
     volumes: ["device:/data"]
     environment:
+      ANISETTE_BACKEND: "macos"
       ANISETTE_MACOS_V3_ROUTING: "50660608"
       ANISETTE_LOCALE: "fr_FR"
 volumes:
@@ -97,9 +101,9 @@ volumes:
 
 ## Device state and restart
 
-On startup (and on V1 requests if not yet provisioned), the server provisions an identity with Apple and atomically writes `identity.json` before serving V1 headers. Subsequent restarts restore the saved identity without contacting Apple; generating OTPs for a provisioned device requires no network access. Corrupted or mismatched state files fail startup rather than silently resetting the device identity.
+On startup (and on V1 requests if not yet provisioned), the server provisions an identity with Apple and atomically writes `<state_dir>/<backend>/identity.json` before serving V1 headers. When `<state_dir>/<backend>/identity.json` does not exist yet, a legacy root `<state_dir>/identity.json` is reused automatically if its recorded `backend` matches, while other backends use `<state_dir>/<backend>/identity.json`. Subsequent restarts restore the saved identity without contacting Apple; generating OTPs for a provisioned device requires no network access. Corrupted or mismatched state files fail startup rather than silently resetting the device identity.
 
-Changing the profile preserves device IDs and ADI state. Omit `ANISETTE_SERIAL_NUMBER` to retain the saved serial. V1 persists an explicit replacement on its next save, even if you later remove the variable. Set it to `"0"` only to reset the serial.
+Changing the profile preserves device IDs and ADI state. Omit `ANISETTE_SERIAL_NUMBER` to retain the saved serial. When restoring an already-provisioned V1 identity, an explicit `ANISETTE_SERIAL_NUMBER` replacement takes effect immediately and persists to `identity.json` on the next V1 request (and is retained even if you later remove the variable). Set it to `"0"` only to reset the serial.
 
 The Docker container runs as UID/GID `10001`. Named Docker volumes automatically inherit `/data` ownership (`10001:10001`, mode `0700`); host bind mounts must be owned by UID `10001` with mode `0700`.
 
@@ -116,7 +120,7 @@ The Docker container runs as UID/GID `10001`. Named Docker volumes automatically
 
 Provisioning respects `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, and `NO_PROXY` (and lowercase variants). When running in Docker, forward proxy variables explicitly (`docker run -e HTTPS_PROXY -e NO_PROXY ...`) and ensure the proxy address is reachable from inside the container namespace.
 
-To verify bundled binary loading without network access or state initialization:
+To verify bundled binary loading without network access, state initialization, or validating unrelated runtime profile/routing variables:
 
 ```sh
 docker run --rm --network none ghcr.io/fdkevin0/anisette-server-rs:latest --backend android --check

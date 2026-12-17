@@ -13,7 +13,7 @@ State snapshots (`adi_pb` and `identity.json`) are backend-specific and cannot b
 ## Host support
 
 - **Linux (`x86_64` and `aarch64`) and macOS (`aarch64`)**: Full support for running the server and persisting private V1 state.
-- **Windows hosts**: Offline unit tests build and pass, but Unix-mode private state storage (`0700`/`0600`) is not implemented on Windows hosts; run the Linux container via Docker Desktop or WSL2 on Windows.
+- **Windows hosts**: Offline unit tests build and pass, and stateless `--v3-only` mode does not require Unix private state storage. Unix-mode private V1 state storage (`0700`/`0600`) is not implemented on Windows hosts; for stateful V1 on Windows, run the Linux container via Docker Desktop or WSL2.
 
 All three backends execute inside isolated in-memory Unicorn VMs with virtual filesystems and do not access host Apple credentials, system registries, or Wine.
 

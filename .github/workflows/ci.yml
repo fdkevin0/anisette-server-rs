@@ -166,7 +166,7 @@ jobs:
           # Android ADI backend (default)
           docker run --rm -p 127.0.0.1:6969:6969 \\
             --mount type=volume,src=anisette-android-data,dst=/data \\
-            ${image} --backend android
+            ${image}
 
           # macOS adid backend
           docker run --rm -p 127.0.0.1:6969:6969 \\

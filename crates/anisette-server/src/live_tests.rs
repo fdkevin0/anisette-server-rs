@@ -186,7 +186,9 @@ fn run_live(binary: &Arc<backend::Assets>, expected_routing: &str) {
     assert!(first["X-Apple-I-MD-M"] == next["X-Apple-I-MD-M"]);
     assert!(first["X-Mme-Device-Id"] == next["X-Mme-Device-Id"]);
     drop(server);
-    let identity_path = directory.join("identity.json");
+    let identity_path = directory
+        .join(binary.backend().name())
+        .join("identity.json");
     let mut legacy: Value =
         serde_json::from_slice(&std::fs::read(&identity_path).unwrap()).unwrap();
     // A failed startup must leave the record intact and release its lock before retry.
@@ -298,7 +300,7 @@ fn run_live(binary: &Arc<backend::Assets>, expected_routing: &str) {
     std::fs::rename(moved, &directory).unwrap();
     assert_eq!(get().status(), 503);
     drop(server);
-    let store = store::Store::open(&directory, binary.backend().name()).unwrap();
+    let store = store::Store::open_backend(&directory, binary.backend().name()).unwrap();
     let (_, _, saved) = store.load().unwrap().unwrap();
     assert_eq!(saved.serial, "new serial");
 }

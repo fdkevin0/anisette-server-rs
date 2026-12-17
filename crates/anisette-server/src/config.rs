@@ -5,7 +5,11 @@ use anisette::{
     },
     provisioning::{DEFAULT_CLIENT_APP_NAME, DEFAULT_SERIAL},
 };
-use std::{ffi::OsString, num::NonZeroU64};
+use std::{
+    ffi::OsString,
+    num::NonZeroU64,
+    path::{Path, PathBuf},
+};
 
 /// One startup snapshot, shared by every request and V1 worker.
 #[derive(Debug)]
@@ -21,12 +25,17 @@ pub struct RuntimeConfig {
 
 #[derive(Debug)]
 pub struct BackendConfig {
+    binary_path: PathBuf,
     client_info: String,
     user_agent: String,
     pub v3_fallback: NonZeroU64,
 }
 
 impl BackendConfig {
+    pub fn binary_path(&self) -> &Path {
+        &self.binary_path
+    }
+
     pub fn profile(&self) -> ClientInfo<'_> {
         ClientInfo {
             client_info: &self.client_info,
@@ -35,18 +44,44 @@ impl BackendConfig {
     }
 }
 
+pub fn resolve_binary_path(
+    backend: Backend,
+    cli_override: Option<&Path>,
+) -> Result<PathBuf, String> {
+    resolve_binary_path_from(backend, cli_override, |name| std::env::var_os(name))
+}
+
+pub(crate) fn resolve_binary_path_from(
+    backend: Backend,
+    cli_override: Option<&Path>,
+    lookup: impl Fn(&str) -> Option<OsString>,
+) -> Result<PathBuf, String> {
+    if let Some(path) = cli_override {
+        return Ok(path.to_path_buf());
+    }
+    let name = backend.binary_env_var();
+    match lookup(name) {
+        Some(value) if value.is_empty() => Err(format!("{name} must not be empty")),
+        Some(value) => Ok(PathBuf::from(value)),
+        None => Ok(backend.default_binary_path().to_path_buf()),
+    }
+}
+
 impl RuntimeConfig {
-    pub fn from_env() -> Result<Self, String> {
-        Self::from_lookup(|name| std::env::var_os(name))
+    pub fn from_env(cli_binary: Option<(Backend, &Path)>) -> Result<Self, String> {
+        Self::from_lookup(cli_binary, |name| std::env::var_os(name))
     }
 
     #[cfg(test)]
     pub(super) fn from_pairs<const N: usize>(pairs: [(&str, &str); N]) -> Result<Self, String> {
         let values = std::collections::HashMap::from(pairs);
-        Self::from_lookup(|key| values.get(key).map(OsString::from))
+        Self::from_lookup(None, |key| values.get(key).map(OsString::from))
     }
 
-    fn from_lookup(lookup: impl Fn(&str) -> Option<OsString>) -> Result<Self, String> {
+    fn from_lookup(
+        cli_binary: Option<(Backend, &Path)>,
+        lookup: impl Fn(&str) -> Option<OsString>,
+    ) -> Result<Self, String> {
         let value = |name: &str| {
             lookup(name)
                 .map(OsString::into_string)
@@ -74,7 +109,10 @@ impl RuntimeConfig {
             let routing = value(&routing_name)?;
             let v3_fallback = parse_decimal_routing(routing.as_deref().unwrap_or(fallback))
                 .ok_or_else(|| format!("{routing_name} must be a positive decimal u64"))?;
+            let cli_override =
+                cli_binary.and_then(|(target, path)| (target == backend).then_some(path));
             Ok(BackendConfig {
+                binary_path: resolve_binary_path_from(backend, cli_override, &lookup)?,
                 client_info: header(&format!("{prefix}_CLIENT_INFO"), profile.client_info)?,
                 user_agent: header(&format!("{prefix}_USER_AGENT"), profile.user_agent)?,
                 v3_fallback,
@@ -110,7 +148,7 @@ impl RuntimeConfig {
 
 #[cfg(test)]
 mod tests {
-    use super::{Backend, RuntimeConfig};
+    use super::{Backend, Path, RuntimeConfig, resolve_binary_path_from};
 
     #[test]
     fn unset_preserves_compiled_defaults() {
@@ -119,6 +157,9 @@ mod tests {
         let macos = config.backend(Backend::Macos);
         let windows = config.backend(Backend::Windows);
 
+        assert_eq!(android.binary_path(), Path::new("/assets"));
+        assert_eq!(macos.binary_path(), Path::new("/assets/CoreADI-26.x86_64"));
+        assert_eq!(windows.binary_path(), Path::new("/assets/CoreADI.dll"));
         assert_eq!(android.v3_fallback.get(), 17_106_176);
         assert_eq!(macos.v3_fallback.get(), 50_660_608);
         assert_eq!(windows.v3_fallback.get(), 84_215_040);
@@ -139,8 +180,10 @@ mod tests {
     #[test]
     fn backend_overrides_are_independent() {
         let config = RuntimeConfig::from_pairs([
+            ("ANISETTE_ANDROID_LIBS", "/custom/android"),
             ("ANISETTE_ANDROID_CLIENT_INFO", "<Android>"),
             ("ANISETTE_ANDROID_V3_ROUTING", "1"),
+            ("ANISETTE_WINDOWS_BINARY", "/custom/CoreADI.dll"),
             ("ANISETTE_WINDOWS_USER_AGENT", "Windows/1"),
             ("ANISETTE_WINDOWS_V3_ROUTING", "18446744073709551615"),
         ])
@@ -149,17 +192,100 @@ mod tests {
         let macos = config.backend(Backend::Macos);
         let windows = config.backend(Backend::Windows);
 
+        assert_eq!(android.binary_path(), Path::new("/custom/android"));
         assert_eq!(android.profile().client_info, "<Android>");
         assert_eq!(android.profile().user_agent, adi_android::USER_AGENT);
         assert_eq!(android.v3_fallback.get(), 1);
+        assert_eq!(macos.binary_path(), Path::new("/assets/CoreADI-26.x86_64"));
         assert_eq!(macos.v3_fallback.get(), 50_660_608);
         assert_eq!(
             macos.profile().user_agent,
             adi_macos::provisioning::USER_AGENT
         );
+        assert_eq!(windows.binary_path(), Path::new("/custom/CoreADI.dll"));
         assert_eq!(windows.profile().client_info, adi_windows::CLIENT_INFO);
         assert_eq!(windows.profile().user_agent, "Windows/1");
         assert_eq!(windows.v3_fallback.get(), u64::MAX);
+    }
+
+    #[test]
+    fn cli_binary_overrides_selected_empty_env_but_unselected_empty_env_fails() {
+        let overridden = RuntimeConfig::from_lookup(
+            Some((Backend::Windows, Path::new("/cli/CoreADI.dll"))),
+            |key| {
+                std::collections::HashMap::from([
+                    ("ANISETTE_WINDOWS_BINARY", ""),
+                    ("ANISETTE_ANDROID_LIBS", "/custom/android"),
+                ])
+                .get(key)
+                .map(std::ffi::OsString::from)
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            overridden.backend(Backend::Windows).binary_path(),
+            Path::new("/cli/CoreADI.dll")
+        );
+        assert_eq!(
+            overridden.backend(Backend::Android).binary_path(),
+            Path::new("/custom/android")
+        );
+
+        let unselected_empty = RuntimeConfig::from_lookup(
+            Some((Backend::Windows, Path::new("/cli/CoreADI.dll"))),
+            |key| {
+                std::collections::HashMap::from([("ANISETTE_ANDROID_LIBS", "")])
+                    .get(key)
+                    .map(std::ffi::OsString::from)
+            },
+        );
+        assert_eq!(
+            unselected_empty.unwrap_err(),
+            "ANISETTE_ANDROID_LIBS must not be empty"
+        );
+    }
+
+    #[test]
+    fn empty_binary_env_vars_are_rejected() {
+        assert_eq!(
+            RuntimeConfig::from_pairs([("ANISETTE_ANDROID_LIBS", "")]).unwrap_err(),
+            "ANISETTE_ANDROID_LIBS must not be empty"
+        );
+        assert_eq!(
+            RuntimeConfig::from_pairs([("ANISETTE_MACOS_BINARY", "")]).unwrap_err(),
+            "ANISETTE_MACOS_BINARY must not be empty"
+        );
+        assert_eq!(
+            RuntimeConfig::from_pairs([("ANISETTE_WINDOWS_BINARY", "")]).unwrap_err(),
+            "ANISETTE_WINDOWS_BINARY must not be empty"
+        );
+    }
+
+    #[test]
+    fn resolve_binary_path_prefers_cli_then_env_then_default() {
+        let with_env = |key: &str| {
+            std::collections::HashMap::from([("ANISETTE_MACOS_BINARY", "/env/adid")])
+                .get(key)
+                .map(std::ffi::OsString::from)
+        };
+        assert_eq!(
+            resolve_binary_path_from(Backend::Macos, Some(Path::new("/cli/adid")), with_env)
+                .unwrap(),
+            Path::new("/cli/adid")
+        );
+        assert_eq!(
+            resolve_binary_path_from(Backend::Macos, None, with_env).unwrap(),
+            Path::new("/env/adid")
+        );
+        assert_eq!(
+            resolve_binary_path_from(Backend::Windows, None, with_env).unwrap(),
+            Path::new("/assets/CoreADI.dll")
+        );
+        assert_eq!(
+            resolve_binary_path_from(Backend::Windows, None, |_| Some(std::ffi::OsString::new()))
+                .unwrap_err(),
+            "ANISETTE_WINDOWS_BINARY must not be empty"
+        );
     }
 
     #[test]
@@ -226,10 +352,21 @@ mod tests {
             "ANISETTE_WINDOWS_USER_AGENT",
             OsString::from_vec(vec![0xff]),
         )]);
-        let result = RuntimeConfig::from_lookup(|key| values.get(key).cloned());
+        let result = RuntimeConfig::from_lookup(None, |key| values.get(key).cloned());
         assert_eq!(
             result.unwrap_err(),
             "ANISETTE_WINDOWS_USER_AGENT must be valid ASCII"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_binary_path_is_preserved_on_unix() {
+        use std::{ffi::OsString, os::unix::ffi::OsStringExt, path::PathBuf};
+        let raw = OsString::from_vec(b"/tmp/\xff/CoreADI.dll".to_vec());
+        let expected = PathBuf::from(raw.clone());
+        let resolved =
+            resolve_binary_path_from(Backend::Windows, None, |_| Some(raw.clone())).unwrap();
+        assert_eq!(resolved, expected);
     }
 }

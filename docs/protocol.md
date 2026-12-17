@@ -46,7 +46,7 @@ The profile matches `/v3/client_info`. [Static header settings](operations.md#ru
 ## Validation and resource budgets
 
 - `identifier` must decode to exactly 16 bytes using canonical padded standard Base64.
-- Binary provisioning fields (`spim`, `ptm`, `tk`) are bounded to 64 KiB decoded, and `adi_pb` is bounded to 3 MiB decoded; HTTP request bodies and WebSocket messages are bounded to 4 MiB + 4 KiB (`413 Payload Too Large` on oversized HTTP bodies).
+- Binary provisioning fields (`spim`, `ptm`, `tk`) are bounded to 64 KiB decoded, and `adi_pb` is bounded to 3 MiB decoded; incoming WebSocket client messages are bounded to 256 KiB, while HTTP request bodies and outbound WebSocket state payloads are bounded to 4 MiB + 4 KiB (`413 Payload Too Large` on oversized HTTP bodies).
 - WebSocket upgrades reject browser `Origin` headers (`400 Bad Request`) to prevent cross-site WebSocket hijacking on loopback.
 - All HTTP responses include `Cache-Control: no-store` and `Implementation-Version: anisette-server-rs/<version>`.
 - WebSocket stages wait at most 3 seconds for each client message and 3 seconds per send; control frames (`Ping`/`Pong`) are bounded to 16 per read and do not extend stage deadlines.
