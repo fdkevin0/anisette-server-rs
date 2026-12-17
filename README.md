@@ -12,7 +12,7 @@ docker run --rm -p 127.0.0.1:6969:6969 \
   ghcr.io/fdkevin0/anisette-server-rs:latest --backend android
 ```
 
-On first startup the server contacts [Apple's provisioning endpoints](docs/operations.md#provisioning-tls-settings) and saves the device identity in `/data`. Keep the named volume across restarts to reuse it.
+On first startup the server contacts [Apple's provisioning endpoints](docs/operations.md#provisioning-tls-settings) and saves the device identity in `/data`. Keep the named volume across restarts to reuse it. For stateless V3-only deployments without `/data` or server-side Apple provisioning, pass `--v3-only` (or set `ANISETTE_V3_ONLY=true`); see [Stateless V3-only mode and Render deployment](docs/operations.md#stateless-v3-only-mode-and-render-deployment) and [`render.yaml`](render.yaml).
 
 Verify the running server:
 
@@ -51,7 +51,7 @@ All four endpoints accept an optional `?backend=android|macos|windows` query par
 
 | Endpoint | Method | Description |
 | --- | --- | --- |
-| `/` | `GET` | Returns Anisette V1 headers (`X-Apple-I-MD`, `X-Apple-I-MD-M`, `X-MMe-Client-Info`, etc.) using the server's persisted identity |
+| `/` | `GET` | Returns Anisette V1 headers (`X-Apple-I-MD`, `X-Apple-I-MD-M`, `X-MMe-Client-Info`, etc.) using the server's persisted identity (`404` under `--v3-only`) |
 | `/v3/client_info` | `GET`, `HEAD` | Returns `client_info` and `user_agent` strings for V3 clients |
 | `/v3/get_headers` | `POST` | Generates V3 OTP headers from client-supplied Base64 `identifier` and `adi_pb` |
 | `/v3/provisioning_session` | `GET` (WebSocket) | Interactive V3 device provisioning session |
