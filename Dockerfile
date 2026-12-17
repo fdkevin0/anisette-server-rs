@@ -65,4 +65,3 @@ RUN anisette-server --backend android --check \
     && anisette-server --backend windows --check
 EXPOSE 6969
 ENTRYPOINT ["anisette-server"]
-CMD ["--backend", "android"]
