@@ -189,6 +189,14 @@ fn run_live(binary: &Arc<backend::Assets>, expected_routing: &str) {
     let identity_path = directory.join("identity.json");
     let mut legacy: Value =
         serde_json::from_slice(&std::fs::read(&identity_path).unwrap()).unwrap();
+    // A failed startup must leave the record intact and release its lock before retry.
+    std::fs::write(&identity_path, b"{}").unwrap();
+    let error = backend::Registry::start(binary.clone(), &directory, defaults())
+        .err()
+        .expect("invalid state must fail startup");
+    assert_eq!(error.to_string(), "invalid state record");
+    assert!(std::fs::read(&identity_path).unwrap() == b"{}");
+
     legacy["headers"]["client_info"] = json!("<Legacy>");
     legacy["headers"]["user_agent"] = json!("legacy/1.0");
     std::fs::write(&identity_path, serde_json::to_vec(&legacy).unwrap()).unwrap();
@@ -245,9 +253,12 @@ fn run_live(binary: &Arc<backend::Assets>, expected_routing: &str) {
     close(third_ws);
     close(fourth_ws);
 
-    let (request, _) = provision_v3(&server, standard_v3_end);
-    server.headers(&request, expected_routing);
-    server.headers(&request, expected_routing);
+    let (device, _) = provision_v3(&server, standard_v3_end);
+    let provisioned = server.headers(&device, expected_routing);
+    assert!(provisioned["X-Apple-I-MD-M"] != first["X-Apple-I-MD-M"]);
+    check_restore();
+    let repeated = server.headers(&device, expected_routing);
+    assert!(repeated["X-Apple-I-MD-M"] == provisioned["X-Apple-I-MD-M"]);
     drop(server);
 
     let config = RuntimeConfig::from_pairs([
@@ -272,7 +283,8 @@ fn run_live(binary: &Arc<backend::Assets>, expected_routing: &str) {
         v1["X-Apple-I-MD-M"] == first["X-Apple-I-MD-M"],
         "machine ID changed"
     );
-    server.headers(&request, expected_routing);
+    let restarted = server.headers(&device, expected_routing);
+    assert!(restarted["X-Apple-I-MD-M"] == provisioned["X-Apple-I-MD-M"]);
     // A failed commit must withhold the OTP and retire the worker even after storage returns.
     let moved = root.path().join("moved");
     let get = || server.client.get(server.url("/")).send().unwrap();

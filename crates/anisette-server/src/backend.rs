@@ -62,6 +62,8 @@ impl Backend {
     }
 }
 
+pub const RESTORE_ERROR: &str = "state restoration or OTP generation failed";
+
 pub struct Registry {
     pub default: Backend,
     pub config: Arc<RuntimeConfig>,
@@ -83,7 +85,7 @@ impl Registry {
         Ok(Arc::new(registry))
     }
 
-    fn new(default: Backend, state_dir: &Path, config: RuntimeConfig) -> Self {
+    pub(crate) fn new(default: Backend, state_dir: &Path, config: RuntimeConfig) -> Self {
         Self {
             default,
             config: Arc::new(config),
@@ -98,15 +100,16 @@ impl Registry {
             .get_or_try_init(|| backend.load(backend.default_binary_path()).map(Arc::new))
     }
 
-    pub fn v3_device_factory(
+    pub fn v3_device(
         &self,
         backend: Backend,
-        state: Option<&[u8]>,
-    ) -> Result<impl Fn(Identifier) -> provisioning::Result<Device> + Copy, &'static str> {
-        let assets = self
-            .assets(backend)
-            .map_err(|_| "requested backend unavailable")?;
-        Ok(move |id: Identifier| assets.device(id.bytes(), state, &self.config))
+        id: Identifier,
+        state: Option<Vec<u8>>,
+    ) -> Result<Device, &'static str> {
+        self.assets(backend)
+            .map_err(|_| "requested backend unavailable")?
+            .device(id.bytes(), state.as_deref(), &self.config)
+            .map_err(|_| RESTORE_ERROR)
     }
 
     pub fn existing_v1_sender(&self, backend: Backend) -> Option<V1Sender> {

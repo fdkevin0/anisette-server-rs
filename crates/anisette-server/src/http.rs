@@ -1,4 +1,4 @@
-use crate::backend::{Backend, Device, Registry};
+use crate::backend::{Backend, Device, RESTORE_ERROR, Registry};
 use anisette::{
     protocol::{
         HeadersRequest, Identifier, InputError, MAX_MESSAGE_BYTES, ServerMessage, parse_message,
@@ -24,7 +24,7 @@ use tokio::{
     net::TcpListener,
     sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch},
     task::{JoinHandle, JoinSet},
-    time::timeout,
+    time::{Instant, timeout, timeout_at},
 };
 use tokio_tungstenite::{
     WebSocketStream,
@@ -36,6 +36,10 @@ use tokio_tungstenite::{
 
 const CLIENT_WAIT: Duration = Duration::from_secs(3);
 const EXECUTION_WAIT: Duration = Duration::from_secs(35);
+const V1_INIT_SLOTS: usize = 2;
+const HEADER_SLOTS: usize = 4;
+const SESSION_SLOTS: usize = 4;
+const MAX_WS_CLIENT_MESSAGE: usize = 256 * 1024;
 type Command = (Bytes, oneshot::Sender<(Value, bool)>);
 type Response = HttpResponse<Full<Bytes>>;
 type Reply = Result<Response, StatusCode>;
@@ -56,7 +60,7 @@ pub fn serve(
 ) -> anisette::provisioning::Result<()> {
     let result = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
-        .max_blocking_threads(8)
+        .max_blocking_threads(V1_INIT_SLOTS + HEADER_SLOTS + SESSION_SLOTS)
         .enable_all()
         .build()?
         .block_on(async {
@@ -78,9 +82,9 @@ pub(crate) async fn accept(listener: TcpListener, registry: Arc<Registry>, shutd
     let app = Arc::new(App {
         registry,
         stopping,
-        v1_init: Arc::new(Semaphore::new(2)),
-        headers: Arc::new(Semaphore::new(4)),
-        sessions: Arc::new(Semaphore::new(4)),
+        v1_init: Arc::new(Semaphore::new(V1_INIT_SLOTS)),
+        headers: Arc::new(Semaphore::new(HEADER_SLOTS)),
+        sessions: Arc::new(Semaphore::new(SESSION_SLOTS)),
         requests: Arc::new(Semaphore::new(32)),
     });
     let mut http = http1::Builder::new();
@@ -110,11 +114,10 @@ pub(crate) async fn accept(listener: TcpListener, registry: Arc<Registry>, shutd
             .with_upgrades();
         connections.spawn(async move {
             tokio::pin!(connection);
-            if !*stopping.borrow() {
-                tokio::select! {
-                    _ = &mut connection => return,
-                    _ = stopping.changed() => {}
-                }
+            tokio::select! {
+                biased;
+                _ = stopping.wait_for(|stop| *stop) => {}
+                _ = &mut connection => return,
             }
             connection.as_mut().graceful_shutdown();
             // A peer that stops reading must not hold process shutdown open.
@@ -125,9 +128,9 @@ pub(crate) async fn accept(listener: TcpListener, registry: Arc<Registry>, shutd
     drop(listener);
     while connections.join_next().await.is_some() {}
     // Permits stay in workers until native execution and cleanup actually finish.
-    let _v1_init = app.v1_init.acquire_many(2).await;
-    let _headers = app.headers.acquire_many(4).await;
-    let _sessions = app.sessions.acquire_many(4).await;
+    let _v1_init = app.v1_init.acquire_many(V1_INIT_SLOTS as u32).await;
+    let _headers = app.headers.acquire_many(HEADER_SLOTS as u32).await;
+    let _sessions = app.sessions.acquire_many(SESSION_SLOTS as u32).await;
 }
 
 fn empty(status: StatusCode) -> Response {
@@ -162,12 +165,13 @@ async fn handle(app: Arc<App>, request: Request<Incoming>) -> Result<Response, I
     metadata(&mut response);
     Ok(response)
 }
-fn select_backend(query: Option<&str>, default: Backend) -> Result<Backend, ()> {
+fn select_backend(query: Option<&str>, default: Backend) -> Result<Backend, StatusCode> {
     match query {
         None | Some("") => Ok(default),
-        Some(query) => {
-            Backend::from_str(query.strip_prefix("backend=").ok_or(())?, false).map_err(|_| ())
-        }
+        Some(query) => query
+            .strip_prefix("backend=")
+            .and_then(|value| Backend::from_str(value, false).ok())
+            .ok_or(StatusCode::BAD_REQUEST),
     }
 }
 async fn route(app: Arc<App>, request: Request<Incoming>) -> Reply {
@@ -175,10 +179,7 @@ async fn route(app: Arc<App>, request: Request<Incoming>) -> Reply {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
     let _permit = permit(&app.requests)?;
-    let backend = || {
-        select_backend(request.uri().query(), app.registry.default)
-            .map_err(|_| StatusCode::BAD_REQUEST)
-    };
+    let backend = || select_backend(request.uri().query(), app.registry.default);
     let allow = match (request.uri().path(), request.method()) {
         ("/", &Method::GET) => return v1(backend()?, app).await,
         ("/v3/client_info", &Method::GET | &Method::HEAD) => {
@@ -220,20 +221,27 @@ fn spawn_worker<T: Send + 'static>(
     })
 }
 
+async fn within_deadline<T, E>(
+    deadline: Instant,
+    work: impl Future<Output = Result<T, E>>,
+) -> Option<T> {
+    timeout_at(deadline, work).await.ok()?.ok()
+}
 async fn v1(backend: Backend, app: Arc<App>) -> Reply {
+    let deadline = Instant::now() + EXECUTION_WAIT;
     let mut sender = app.registry.existing_v1_sender(backend);
     if sender.is_none() {
         let task = spawn_worker(permit(&app.v1_init)?, move || {
             app.registry.v1_sender(backend)
         });
-        sender = within(EXECUTION_WAIT, task).await.and_then(Result::ok);
+        sender = within_deadline(deadline, task).await.and_then(Result::ok);
     }
     if let Some(sender) = sender {
         let (reply, receive) = oneshot::channel();
         sender
             .try_send(reply)
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-        if let Some(value) = within(EXECUTION_WAIT, receive).await {
+        if let Some(value) = within_deadline(deadline, receive).await {
             return Ok(json(value));
         }
     }
@@ -241,8 +249,10 @@ async fn v1(backend: Backend, app: Arc<App>) -> Reply {
     *response.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
     Ok(response)
 }
-fn decode_headers(bytes: &[u8]) -> Result<(Identifier, Vec<u8>), InputError> {
-    parse_message::<HeadersRequest>(bytes)?.decode()
+fn decode_headers(bytes: Bytes) -> Result<(Identifier, Vec<u8>), InputError> {
+    let request = parse_message::<HeadersRequest>(&bytes)?;
+    drop(bytes); // The parsed request already owns the Base64 data.
+    request.decode()
 }
 async fn headers(backend: Backend, app: Arc<App>, body: Incoming) -> Reply {
     let body = Limited::new(body, MAX_MESSAGE_BYTES).collect();
@@ -252,14 +262,13 @@ async fn headers(backend: Backend, app: Arc<App>, body: Incoming) -> Reply {
         Ok(Err(_)) => return Err(StatusCode::BAD_REQUEST),
         Err(_) => return Err(StatusCode::REQUEST_TIMEOUT),
     };
-    let Ok((identifier, state)) = decode_headers(&bytes) else {
-        return Ok(failure("invalid identifier or state"));
-    };
-    const RESTORE_ERROR: &str = "state restoration or OTP generation failed";
     let task = spawn_worker(permit(&app.headers)?, move || {
-        let restore = app.registry.v3_device_factory(backend, Some(&state))?;
-        restore(identifier)
-            .and_then(Device::v3_headers)
+        let Ok((identifier, state)) = decode_headers(bytes) else {
+            return Err("invalid identifier or state");
+        };
+        app.registry
+            .v3_device(backend, identifier, Some(state))?
+            .v3_headers()
             .map_err(|_| RESTORE_ERROR)
     });
     Ok(within(EXECUTION_WAIT, task)
@@ -273,7 +282,7 @@ fn upgrade_response<B>(request: &Request<B>) -> Result<Response, ()> {
         return Err(());
     }
     let key = request.headers().get("sec-websocket-key").ok_or(())?;
-    if STANDARD.decode(key.as_bytes()).map_err(|_| ())?.len() != 16 {
+    if STANDARD.decode_slice(key.as_bytes(), &mut [0; 16]) != Ok(16) {
         return Err(());
     }
     tungstenite::handshake::server::create_response_with_body(request, Full::default)
@@ -281,8 +290,8 @@ fn upgrade_response<B>(request: &Request<B>) -> Result<Response, ()> {
 }
 fn websocket_config() -> WebSocketConfig {
     WebSocketConfig::default()
-        .max_message_size(Some(MAX_MESSAGE_BYTES))
-        .max_frame_size(Some(MAX_MESSAGE_BYTES))
+        .max_message_size(Some(MAX_WS_CLIENT_MESSAGE))
+        .max_frame_size(Some(MAX_WS_CLIENT_MESSAGE))
         .max_write_buffer_size(MAX_MESSAGE_BYTES + 65536)
 }
 fn provision(backend: Backend, app: Arc<App>, mut request: Request<Incoming>) -> Reply {
@@ -301,12 +310,12 @@ fn provision(backend: Backend, app: Arc<App>, mut request: Request<Incoming>) ->
         .await;
         let (sender, mut receiver) = mpsc::channel::<Command>(1);
         let task = spawn_worker(permit, move || {
-            let open = app.registry.v3_device_factory(backend, None);
+            let open = |id| app.registry.v3_device(backend, id, None);
             let mut session = Session::<Device>::new();
             while let Some((bytes, reply)) = receiver.blocking_recv()
                 && !reply.is_closed()
             {
-                let Some(value) = session.receive(&bytes, |id| open?(id)) else {
+                let Some(value) = session.receive(&bytes, open) else {
                     break;
                 };
                 let closed = session.is_closed();
@@ -347,34 +356,38 @@ async fn conversation<S: AsyncRead + AsyncWrite + Unpin>(
             };
             let (reply, receive) = oneshot::channel();
             sender.try_send((frame.into_data(), reply)).ok()?;
-            let reply = within(EXECUTION_WAIT, receive).await;
-            Some(reply.unwrap_or_else(timed_out))
+            match timeout(EXECUTION_WAIT, receive).await {
+                Ok(Ok(reply)) => Some(reply),
+                Ok(Err(_)) => None,
+                Err(_) => Some(timed_out()),
+            }
         };
-        let (value, closed) = tokio::select! {
+        let response = tokio::select! {
             _ = stopping.changed() => break,
-            reply = exchange => match reply {
-                Some(reply) => reply,
-                None => break,
-            },
+            reply = exchange => reply,
+        };
+        let Some((value, closed)) = response else {
+            break;
         };
         if !send(&mut socket, value).await || closed {
             break;
         }
     }
-    drop(sender);
     let close = CloseFrame {
         code: CloseCode::Normal,
         reason: "".into(),
     };
     let _ = timeout(CLIENT_WAIT, socket.close(Some(close))).await;
+    drop(sender);
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        Arc, Backend, Command, Duration, HeaderValue, MAX_MESSAGE_BYTES, Request, Semaphore,
-        StatusCode, StreamExt, TcpListener, Value, conversation, decode_headers, header, json,
-        metadata, mpsc, select_backend, spawn_worker, upgrade_response, watch, websocket_config,
+        Arc, Backend, Bytes, Command, Duration, HeaderValue, InputError, MAX_MESSAGE_BYTES,
+        Request, Semaphore, StatusCode, StreamExt, TcpListener, Value, conversation,
+        decode_headers, header, json, metadata, mpsc, select_backend, spawn_worker,
+        upgrade_response, watch, websocket_config,
     };
     use futures_util::SinkExt;
     use tokio::{net::TcpStream, time};
@@ -552,10 +565,15 @@ mod tests {
         );
         assert!(upgrade_response(&request).is_err());
         request.headers_mut().remove(header::ORIGIN);
-        request
-            .headers_mut()
-            .insert("sec-websocket-key", HeaderValue::from_static("bad"));
-        assert!(upgrade_response(&request).is_err());
+        let mut reject_key = |value| {
+            request
+                .headers_mut()
+                .insert("sec-websocket-key", HeaderValue::from_static(value));
+            assert!(upgrade_response(&request).is_err());
+        };
+        reject_key("bad");
+        reject_key("dGhlIHNhbXBsZSBub25j");
+        reject_key("dGhlIHNhbXBsZSBub25jZSE=");
         request.headers_mut().insert(
             "sec-websocket-key",
             HeaderValue::from_static("dGhlIHNhbXBsZSBub25jZQ=="),
@@ -565,33 +583,97 @@ mod tests {
     }
     #[test]
     fn body_errors_are_rejected_before_backend_execution() {
-        for bytes in [
-            b"{}".as_slice(),
-            b"{\"identifier\":\"AA==\",\"adi_pb\":\"AA==\"}",
-            &vec![0; MAX_MESSAGE_BYTES + 1],
-        ] {
-            assert!(decode_headers(bytes).is_err());
-        }
+        assert_eq!(
+            decode_headers(Bytes::from("{}")),
+            Err(InputError::InvalidJson)
+        );
+        let invalid = Bytes::from(r#"{"identifier":"AA==","adi_pb":"AA=="}"#);
+        assert_eq!(decode_headers(invalid), Err(InputError::InvalidIdentifier));
+        let oversized = Bytes::from(vec![0; MAX_MESSAGE_BYTES + 1]);
+        assert_eq!(decode_headers(oversized), Err(InputError::TooLarge));
     }
     #[test]
     fn query_parameter_selects_backend_or_rejects_invalid_values() {
         assert_eq!(select_backend(None, Backend::Android), Ok(Backend::Android));
         assert_eq!(select_backend(Some(""), Backend::Macos), Ok(Backend::Macos));
-        for (query, expected) in [
-            ("backend=android", Backend::Android),
-            ("backend=macos", Backend::Macos),
-            ("backend=windows", Backend::Windows),
-        ] {
-            assert_eq!(select_backend(Some(query), Backend::Android), Ok(expected));
-        }
-        for invalid in [
-            "backend=ios",
-            "backend=",
-            "other=android",
-            "backend=android&backend=macos",
-            "backend=android&extra=1",
-        ] {
-            assert!(select_backend(Some(invalid), Backend::Android).is_err());
-        }
+        let select = |query| select_backend(Some(query), Backend::Android);
+        assert_eq!(select("backend=android"), Ok(Backend::Android));
+        assert_eq!(select("backend=macos"), Ok(Backend::Macos));
+        assert_eq!(select("backend=windows"), Ok(Backend::Windows));
+        let invalid = Err(StatusCode::BAD_REQUEST);
+        assert_eq!(select("backend=ios"), invalid);
+        assert_eq!(select("backend="), invalid);
+        assert_eq!(select("other=android"), invalid);
+        assert_eq!(select("backend=android&backend=macos"), invalid);
+        assert_eq!(select("backend=android&extra=1"), invalid);
+    }
+    #[tokio::test(start_paused = true)]
+    async fn http_routes_enforce_methods_payload_limits_and_body_timeouts() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let root = tempfile::tempdir().unwrap();
+        let config = crate::config::RuntimeConfig::from_pairs([]).unwrap();
+        let registry = Arc::new(super::Registry::new(Backend::Android, root.path(), config));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stop, shutdown) = super::oneshot::channel::<()>();
+        let server = tokio::spawn(super::accept(listener, registry, async {
+            let _ = shutdown.await;
+        }));
+
+        let exchange = async |raw: &[u8]| -> String {
+            let mut stream = TcpStream::connect(addr).await.unwrap();
+            let _ = stream.write_all(raw).await;
+            let mut buf = Vec::new();
+            stream.read_to_end(&mut buf).await.unwrap();
+            String::from_utf8(buf).unwrap()
+        };
+
+        let not_found =
+            exchange(b"GET /missing HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                .await;
+        assert!(not_found.starts_with("HTTP/1.1 404 "));
+
+        let bad_method = exchange(
+            b"DELETE /v3/client_info HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(bad_method.starts_with("HTTP/1.1 405 "));
+        assert!(bad_method.contains("allow: GET, HEAD\r\n"));
+
+        let bad_headers = exchange(
+            b"POST /v3/get_headers HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+        )
+        .await;
+        assert!(bad_headers.starts_with("HTTP/1.1 200 "));
+        assert!(bad_headers.contains(r#""result":"GetHeadersError""#));
+        assert!(bad_headers.contains(r#""message":"invalid identifier or state""#));
+
+        let too_large_len = MAX_MESSAGE_BYTES + 1;
+        let mut too_large_req = format!(
+            "POST /v3/get_headers HTTP/1.1\r\nHost: localhost\r\nContent-Length: {too_large_len}\r\nConnection: close\r\n\r\n"
+        )
+        .into_bytes();
+        too_large_req.resize(too_large_req.len() + too_large_len, b' ');
+        let too_large = exchange(&too_large_req).await;
+        assert!(too_large.starts_with("HTTP/1.1 413 "));
+
+        // Stalled request body triggers 408 Request Timeout deterministically under paused time.
+        let mut stalled = TcpStream::connect(addr).await.unwrap();
+        stalled
+            .write_all(
+                b"POST /v3/get_headers HTTP/1.1\r\nHost: localhost\r\nContent-Length: 10\r\nConnection: close\r\n\r\n{",
+            )
+            .await
+            .unwrap();
+        let mut timed_out = Vec::new();
+        stalled.read_to_end(&mut timed_out).await.unwrap();
+        assert!(
+            String::from_utf8(timed_out)
+                .unwrap()
+                .starts_with("HTTP/1.1 408 ")
+        );
+
+        let _ = stop.send(());
+        server.await.unwrap();
     }
 }

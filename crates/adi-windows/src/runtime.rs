@@ -59,8 +59,11 @@ impl guest::Guest for Env {
     const RET: &'static [u8] = &[0xc3];
     const BUDGET_ERROR: &'static str = "Windows execution budget exhausted";
     fn stack(cpu: &mut Cpu<'_>) -> Result<(), uc_error> {
+        const ZERO_PAGE: &[u8] = &[0; 4096];
         let stack = STACK + STACK_SIZE - 4096 - 8;
-        cpu.mem_write(STACK, &vec![0; STACK_SIZE as usize])?;
+        for page in (STACK..STACK + STACK_SIZE).step_by(ZERO_PAGE.len()) {
+            cpu.mem_write(page, ZERO_PAGE)?;
+        }
         cpu.mem_write(stack, &Self::RETURN.to_le_bytes())?;
         cpu.reg_write(Reg::RSP, stack)
     }
@@ -749,6 +752,22 @@ mod tests {
             [e, f, g, h].map(u64::to_le_bytes).as_flattened(),
         )
         .unwrap();
+    }
+    #[test]
+    fn next_call_clears_the_entire_stack_except_its_return_address() {
+        let cpu = &mut artificial().cpu;
+        cpu.mem_write(STACK, &vec![0xa5; STACK_SIZE as usize])
+            .unwrap();
+        assert_eq!(
+            guest::invoke(cpu, 0x7c800000, &[], guest::Stop::Return).unwrap(),
+            1
+        );
+        let mut stack = cpu.mem_read_as_vec(STACK, STACK_SIZE as usize).unwrap();
+        let top = (cpu.reg_read(Reg::RSP).unwrap() - STACK) as usize;
+        assert_eq!(top, 0xff000);
+        assert_eq!(&stack[top - 8..top], &0x71000000u64.to_le_bytes());
+        stack[top - 8..top].fill(0);
+        assert_eq!(stack.into_iter().max(), Some(0));
     }
     #[test]
     fn rejected_exchange_cancels_the_original_session() {
