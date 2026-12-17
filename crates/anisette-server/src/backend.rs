@@ -64,12 +64,16 @@ impl Backend {
 
 pub const RESTORE_ERROR: &str = "state restoration or OTP generation failed";
 
+struct V1State {
+    state_dir: PathBuf,
+    workers: [OnceCell<V1Worker>; 3],
+}
+
 pub struct Registry {
     pub default: Backend,
     pub config: Arc<RuntimeConfig>,
-    state_dir: PathBuf,
     assets: [OnceCell<Arc<Assets>>; 3],
-    workers: [OnceCell<V1Worker>; 3],
+    v1: Option<V1State>,
 }
 
 impl Registry {
@@ -85,14 +89,42 @@ impl Registry {
         Ok(Arc::new(registry))
     }
 
+    pub fn start_v3_only(default_assets: Arc<Assets>, config: RuntimeConfig) -> Arc<Self> {
+        let default = default_assets.backend();
+        let mut registry = Self {
+            default,
+            config: Arc::new(config),
+            assets: Default::default(),
+            v1: None,
+        };
+        registry.assets[default as usize] = OnceCell::with_value(default_assets);
+        Arc::new(registry)
+    }
+
     pub(crate) fn new(default: Backend, state_dir: &Path, config: RuntimeConfig) -> Self {
         Self {
             default,
             config: Arc::new(config),
-            state_dir: state_dir.to_path_buf(),
             assets: Default::default(),
-            workers: Default::default(),
+            v1: Some(V1State {
+                state_dir: state_dir.to_path_buf(),
+                workers: Default::default(),
+            }),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_v3_only(default: Backend, config: RuntimeConfig) -> Self {
+        Self {
+            default,
+            config: Arc::new(config),
+            assets: Default::default(),
+            v1: None,
+        }
+    }
+
+    pub fn v1_enabled(&self) -> bool {
+        self.v1.is_some()
     }
 
     fn assets(&self, backend: Backend) -> provisioning::Result<&Arc<Assets>> {
@@ -113,22 +145,26 @@ impl Registry {
     }
 
     pub fn existing_v1_sender(&self, backend: Backend) -> Option<V1Sender> {
-        self.workers[backend as usize]
+        self.v1.as_ref()?.workers[backend as usize]
             .get()
             .map(|worker| worker.sender.clone())
     }
 
     pub fn v1_sender(&self, backend: Backend) -> provisioning::Result<V1Sender> {
-        self.workers[backend as usize]
-            .get_or_try_init(|| V1Worker::start(self, backend))
+        let v1 = self.v1.as_ref().ok_or("V1 endpoints are disabled")?;
+        v1.workers[backend as usize]
+            .get_or_try_init(|| V1Worker::start(self, &v1.state_dir, backend))
             .map(|worker| worker.sender.clone())
     }
 
     // Call after the async runtime has dropped all request and WebSocket tasks.
     pub fn shutdown(self: Arc<Self>) -> Result<(), &'static str> {
         let registry = Arc::into_inner(self).ok_or("server still in use")?;
+        let Some(v1) = registry.v1 else {
+            return Ok(());
+        };
         // Collect join handles first so every worker's sender drops before waiting on any one.
-        let joins: Vec<_> = registry
+        let joins: Vec<_> = v1
             .workers
             .into_iter()
             .filter_map(OnceCell::into_inner)
@@ -163,10 +199,14 @@ struct V1Worker {
     join: thread::JoinHandle<()>,
 }
 impl V1Worker {
-    fn start(registry: &Registry, backend: Backend) -> provisioning::Result<Self> {
+    fn start(
+        registry: &Registry,
+        state_dir: &Path,
+        backend: Backend,
+    ) -> provisioning::Result<Self> {
         let assets = registry.assets(backend)?.clone();
         let config = registry.config.clone();
-        let dir = v1_state_dir(&registry.state_dir, registry.default, backend);
+        let dir = v1_state_dir(state_dir, registry.default, backend);
         let store = Store::open(&dir, backend.name())?;
         let (ready, startup) = mpsc::sync_channel(1);
         let join = thread::Builder::new()

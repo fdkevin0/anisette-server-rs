@@ -28,6 +28,9 @@ struct Args {
     binary: Option<PathBuf>,
     #[arg(long, env = "ANISETTE_STATE_DIR", default_value = "data")]
     state_dir: PathBuf,
+    /// Disable stateful V1 `/` endpoints and run stateless V3 endpoints only.
+    #[arg(long, env = "ANISETTE_V3_ONLY")]
+    v3_only: bool,
     /// Verify the backend binary files and exit without network or state access.
     #[arg(long)]
     check: bool,
@@ -60,7 +63,11 @@ fn run(args: Args) -> anisette::provisioning::Result<()> {
         println!("{} backend binaries verified", args.backend.name());
         return Ok(());
     }
-    let registry = backend::Registry::start(assets, &args.state_dir, config)?;
+    let registry = if args.v3_only {
+        backend::Registry::start_v3_only(assets, config)
+    } else {
+        backend::Registry::start(assets, &args.state_dir, config)?
+    };
     http::serve(
         registry,
         tokio::net::TcpListener::bind(args.listen),
@@ -84,20 +91,17 @@ async fn shutdown_signal() {
 
 #[cfg(test)]
 mod tests {
-    use super::{Args, Backend, Parser, Path, SocketAddr};
-    use clap::CommandFactory;
+    use super::{Args, Backend, Path, SocketAddr};
+    use clap::{CommandFactory, FromArgMatches};
 
     fn parse(extra: &[&str]) -> Result<Args, clap::Error> {
-        // Supply env-backed flags explicitly so ambient ANISETTE_LISTEN/STATE_DIR cannot leak in.
-        let mut argv = vec![
-            "server",
-            "--listen",
-            "127.0.0.1:6969",
-            "--state-dir",
-            "data",
-        ];
+        // Strip env bindings on Args so ambient ANISETTE_* variables cannot leak into unit tests.
+        let mut argv = vec!["server"];
         argv.extend_from_slice(extra);
-        Args::try_parse_from(argv)
+        let matches = Args::command()
+            .mut_args(|arg| arg.env(None::<&str>))
+            .try_get_matches_from(argv)?;
+        Args::from_arg_matches(&matches)
     }
 
     #[test]
@@ -109,8 +113,7 @@ mod tests {
         let check = |backend, binary| {
             let args = parse(&["--backend", backend]).unwrap();
             assert_eq!(args.binary_path(), Path::new(binary));
-            let args = Args::try_parse_from([
-                "server",
+            let args = parse(&[
                 "--backend",
                 backend,
                 "--binary",
@@ -132,7 +135,8 @@ mod tests {
 
     #[test]
     fn cli_defaults_and_validation() {
-        let cmd = Args::command();
+        let mut cmd = Args::command();
+        cmd.build();
         let listen_default = cmd
             .get_arguments()
             .find(|a| a.get_id() == "listen")
@@ -149,16 +153,24 @@ mod tests {
             .unwrap()
             .get_default_values()[0];
         assert_eq!(state_default, "data");
+        let v3_only_arg = cmd
+            .get_arguments()
+            .find(|a| a.get_id() == "v3_only")
+            .unwrap();
+        assert_eq!(v3_only_arg.get_default_values()[0], "false");
+        assert_eq!(
+            v3_only_arg.get_env().and_then(|v| v.to_str()),
+            Some("ANISETTE_V3_ONLY")
+        );
 
         assert!(parse(&["--backend", "android"]).is_ok());
         assert!(parse(&["--backend", "macos"]).is_ok());
         assert!(parse(&["--backend", "windows"]).is_ok());
         assert!(parse(&["--check"]).unwrap().check);
         assert!(!parse(&[]).unwrap().check);
+        assert!(parse(&["--v3-only"]).unwrap().v3_only);
+        assert!(!parse(&[]).unwrap().v3_only);
         assert!(parse(&["--backend", "fake"]).is_err());
-        assert!(
-            Args::try_parse_from(["server", "--listen", "bad-address", "--state-dir", "data",])
-                .is_err()
-        );
+        assert!(parse(&["--listen", "bad-address", "--state-dir", "data"]).is_err());
     }
 }

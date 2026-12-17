@@ -65,8 +65,13 @@ pub fn serve(
         .build()?
         .block_on(async {
             let listener = listener.await?;
+            let mode = if registry.v1_enabled() {
+                ""
+            } else {
+                "mode=v3-only; "
+            };
             eprintln!(
-                "Listening on {}; default backend={}; override per request with ?backend=android|macos|windows",
+                "Listening on {}; {mode}default backend={}; override per request with ?backend=android|macos|windows",
                 listener.local_addr()?,
                 registry.default.name()
             );
@@ -181,6 +186,7 @@ async fn route(app: Arc<App>, request: Request<Incoming>) -> Reply {
     let _permit = permit(&app.requests)?;
     let backend = || select_backend(request.uri().query(), app.registry.default);
     let allow = match (request.uri().path(), request.method()) {
+        ("/", _) if !app.registry.v1_enabled() => return Err(StatusCode::NOT_FOUND),
         ("/", &Method::GET) => return v1(backend()?, app).await,
         ("/v3/client_info", &Method::GET | &Method::HEAD) => {
             let profile = app.registry.config.backend(backend()?).profile();
@@ -675,5 +681,53 @@ mod tests {
 
         let _ = stop.send(());
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn v3_only_disables_root_and_serves_v3_endpoints() {
+        let config = crate::config::RuntimeConfig::from_pairs([]).unwrap();
+        let registry = Arc::new(super::Registry::new_v3_only(Backend::Android, config));
+        assert!(!registry.v1_enabled());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stop, shutdown) = super::oneshot::channel::<()>();
+        let server = tokio::spawn(super::accept(listener, registry.clone(), async {
+            let _ = shutdown.await;
+        }));
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let root_get = client.get(format!("http://{addr}/")).send().await.unwrap();
+        assert_eq!(root_get.status(), StatusCode::NOT_FOUND);
+
+        let root_post = client.post(format!("http://{addr}/")).send().await.unwrap();
+        assert_eq!(root_post.status(), StatusCode::NOT_FOUND);
+
+        let root_head = client.head(format!("http://{addr}/")).send().await.unwrap();
+        assert_eq!(root_head.status(), StatusCode::NOT_FOUND);
+
+        let info = client
+            .get(format!("http://{addr}/v3/client_info"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(info.status(), StatusCode::OK);
+        let profile: Value = info.json().await.unwrap();
+        assert_eq!(profile["client_info"], adi_android::CLIENT_INFO);
+        assert_eq!(profile["user_agent"], adi_android::USER_AGENT);
+
+        let headers = client
+            .post(format!("http://{addr}/v3/get_headers"))
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(headers.status(), StatusCode::OK);
+        let body: Value = headers.json().await.unwrap();
+        assert_eq!(body["result"], "GetHeadersError");
+        assert_eq!(body["message"], "invalid identifier or state");
+
+        let _ = stop.send(());
+        server.await.unwrap();
+        assert!(registry.shutdown().is_ok());
     }
 }
