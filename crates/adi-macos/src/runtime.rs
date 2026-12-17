@@ -345,4 +345,48 @@ mod tests {
             "poisoned runtime must not export state"
         );
     }
+
+    #[test]
+    fn instruction_limit_includes_the_last_allowed_instruction() {
+        let mut cpu = guest::cpu(Env::default(), &[(STACK, STACK_SIZE)]).unwrap();
+        cpu.mem_map(0x1000, 4096, Prot::ALL).unwrap();
+        // From 0x1001, 43 NOPs, DEC EDI and JNZ execute 45 × 1,111,111 times in total.
+        cpu.mem_write(0x1000, &[0x90; 44]).unwrap();
+        cpu.mem_write(0x102c, &[0xff, 0xcf, 0x75, 0xd1]).unwrap();
+        // MOV EAX,42, three NOPs and RET use the last five instructions.
+        cpu.mem_write(0x1030, &[0xb8, 42, 0, 0, 0, 0x90, 0x90, 0x90, 0xc3])
+            .unwrap();
+        let args = [1_111_111];
+        assert_eq!(
+            guest::invoke(&mut cpu, 0x1001, &args, guest::Stop::Return).unwrap(),
+            42
+        );
+        cpu.reg_write(Reg::RAX, 0).unwrap();
+        assert!(matches!(
+            guest::invoke(&mut cpu, 0x1000, &args, guest::Stop::Return),
+            Err(Error::Execution("execution budget exhausted"))
+        ));
+        assert_eq!(cpu.reg_read(Reg::RAX).unwrap(), 42);
+        assert_eq!(cpu.reg_read(Reg::RIP).unwrap(), 0x1038);
+        assert!(cpu.get_data().poisoned());
+    }
+
+    #[test]
+    fn zero_remaining_budget_stops_at_next_block_entry() {
+        let mut cpu = guest::cpu(Env::default(), &[(STACK, STACK_SIZE)]).unwrap();
+        cpu.mem_map(0x1000, 4096, Prot::ALL).unwrap();
+        // 48 NOPs, DEC EDI, JNZ = 50 instructions × 1,000,000 = 50,000,000 exact budget.
+        cpu.mem_write(0x1000, &[0x90; 48]).unwrap();
+        cpu.mem_write(0x1030, &[0xff, 0xcf, 0x75, 0xcc]).unwrap();
+        // Next block starts with Status::Running(0) and must not execute MOV EAX, 99.
+        cpu.mem_write(0x1034, &[0xb8, 99, 0, 0, 0, 0xc3]).unwrap();
+        cpu.reg_write(Reg::RAX, 0).unwrap();
+        assert!(matches!(
+            guest::invoke(&mut cpu, 0x1000, &[1_000_000], guest::Stop::Return),
+            Err(Error::Execution("execution budget exhausted"))
+        ));
+        assert_eq!(cpu.reg_read(Reg::RAX).unwrap(), 0);
+        assert_eq!(cpu.reg_read(Reg::RIP).unwrap(), 0x1034);
+        assert!(cpu.get_data().poisoned());
+    }
 }

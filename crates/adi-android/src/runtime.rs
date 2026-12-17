@@ -409,6 +409,38 @@ mod tests {
     }
 
     #[test]
+    fn arm64_preserves_a_fault_in_the_last_partial_block() {
+        // 43 NOPs, SUBS X0,X0,#1 and B.NE leave five instructions for a six-instruction block.
+        let run = |fault_index: usize| {
+            let mut runtime = arm64();
+            let cpu = &mut runtime.cpu;
+            let mut code = [0xd503201fu32; 52];
+            code[43..45].copy_from_slice(&[0xf1000400, 0x54fffa81]);
+            code[fault_index] = 0xf9400041; // LDR X1,[X2] faults on the unmapped null page.
+            code[51] = 0xd65f03c0; // RET
+            cpu.mem_write(0x1000, code.map(u32::to_le_bytes).as_flattened())
+                .unwrap();
+            let result = guest::invoke(cpu, 0x1000, &[1_111_111], guest::Stop::Return);
+            assert!(cpu.get_data().poisoned());
+            result
+        };
+        // First and fifth remaining instructions fault inside the permitted prefix.
+        assert!(matches!(
+            run(45),
+            Err(Error::Unicorn(uc_error::READ_UNMAPPED))
+        ));
+        assert!(matches!(
+            run(49),
+            Err(Error::Unicorn(uc_error::READ_UNMAPPED))
+        ));
+        // Sixth instruction lies past the 50M budget and must stop before faulting.
+        assert!(matches!(
+            run(50),
+            Err(Error::Invalid("execution budget exhausted"))
+        ));
+    }
+
+    #[test]
     fn arm64_loop_stops_and_poisoned_runtime_cannot_continue() {
         let mut runtime = arm64();
         runtime.cpu.mem_write(0x1000, &[0, 0, 0, 0x14]).unwrap();

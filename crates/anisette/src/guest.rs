@@ -2,13 +2,15 @@
 pub mod commands;
 pub mod files;
 use crate::memory::{Heap, MemoryError};
-use std::{collections::BTreeMap, fmt, sync::Arc};
+use std::{collections::BTreeMap, fmt, sync::Arc, time::Instant};
 use unicorn_engine::{
-    Unicorn, uc_error,
+    TranslationBlock, Unicorn, uc_error,
     unicorn_const::{Arch, Mode, Prot},
 };
 
 pub const HEAP_SIZE: u64 = 0x1000000;
+const TIMEOUT_US: u64 = 5_000_000;
+const INSTRUCTIONS: usize = 50_000_000;
 pub type Cpu<'a, G> = Unicorn<'a, State<G>>;
 
 // Each backend keeps its own runtime and error types. Only the fault state is safe to log.
@@ -105,6 +107,8 @@ pub struct State<G: Guest> {
 
 enum Status<E> {
     Ready,
+    Running(usize),
+    Tail(usize),
     Poisoned,
     RunLoop,
     Fault(E),
@@ -151,6 +155,7 @@ pub fn cpu<G: Guest>(os: G, regions: &[(u64, u64)]) -> Result<Cpu<'static, G>, G
     for &(address, size) in regions {
         cpu.mem_map(address, size, Prot::READ | Prot::WRITE)?;
     }
+    cpu.add_block_hook(1, 0, hook(charge_block))?;
     Ok(cpu)
 }
 
@@ -163,6 +168,31 @@ fn hook<G: Guest>(
             let _ = cpu.emu_stop();
         }
     }
+}
+
+fn charge_block<G: Guest>(cpu: &mut Cpu<'_, G>, pc: u64, size: u32) -> Result<(), G::Error> {
+    let remaining = match cpu.get_data().status {
+        Status::Running(0) => return Err(G::BUDGET_ERROR.into()),
+        Status::Running(n) => n,
+        _ => return Ok(()),
+    };
+    // The hook reports bytes. Use Unicorn's instruction count for the translated block.
+    let mut block = TranslationBlock {
+        pc: 0,
+        icount: 0,
+        size: 0,
+    };
+    cpu.ctl_request_cache(pc, Some(&mut block))?;
+    if block.pc != pc || u32::from(block.size) != size || block.icount == 0 {
+        return Err("inconsistent guest translation block".into());
+    }
+    if let Some(left) = remaining.checked_sub(usize::from(block.icount)) {
+        cpu.get_data_mut().status = Status::Running(left);
+    } else {
+        cpu.get_data_mut().status = Status::Tail(remaining);
+        cpu.emu_stop()?;
+    }
+    Ok(())
 }
 
 /// Installs return instructions and dispatches imports by their relocated addresses.
@@ -228,12 +258,25 @@ pub fn invoke<G: Guest>(
         return Err("too many arguments".into());
     }
     // Only a completed native call makes the guest reusable.
-    cpu.get_data_mut().status = Status::Poisoned;
+    cpu.get_data_mut().status = Status::Running(INSTRUCTIONS);
     for (i, &reg) in G::ARGS.iter().enumerate() {
         cpu.reg_write(reg, args.get(i).copied().unwrap_or(0))?;
     }
     G::stack(cpu)?;
-    cpu.emu_start(address, G::RETURN, 5_000_000, 50_000_000)?;
+    let start = Instant::now();
+    cpu.emu_start(address, G::RETURN, TIMEOUT_US, 0)?;
+    if let Status::Tail(remaining) = cpu.get_data().status {
+        // Retranslate the final partial block with the per-instruction hook so that
+        // faults and effects inside the remaining budget keep their original order.
+        let pc = cpu.reg_read(G::PC)?;
+        cpu.ctl_flush_tb()?;
+        let elapsed = u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX);
+        let time_left = TIMEOUT_US.saturating_sub(elapsed);
+        if time_left == 0 {
+            return Err(G::BUDGET_ERROR.into());
+        }
+        cpu.emu_start(pc, G::RETURN, time_left, remaining)?;
+    }
     let actual = match std::mem::replace(&mut cpu.get_data_mut().status, Status::Poisoned) {
         Status::Fault(error) => return Err(error),
         Status::RunLoop if stop == Stop::RunLoop => Stop::RunLoop,
