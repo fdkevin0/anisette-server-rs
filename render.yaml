@@ -1,0 +1,13 @@
+services:
+  - type: web
+    name: anisette-server-rs
+    runtime: image
+    image:
+      url: ghcr.io/fdkevin0/anisette-server-rs:latest
+    plan: free
+    healthCheckPath: /v3/client_info
+    envVars:
+      - key: ANISETTE_LISTEN
+        value: "0.0.0.0:10000"
+      - key: ANISETTE_V3_ONLY
+        value: "true"
