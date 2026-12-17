@@ -2,13 +2,13 @@
 
 The repository retains GPL-2.0-only, including adapted os-findmy-e code. The production server uses Hyper/Tokio/Tungstenite for incoming requests and reqwest with rustls for Apple HTTPS provisioning. Reqwest, its TLS dependencies (including AWS-LC), and `sync_wrapper` are runtime dependencies; they are not limited to the integration-test client.
 
-The normal dependency graph now includes Apache-2.0-only `sync_wrapper`. The earlier curl-based dependency separation no longer applies. This inventory records declared licenses, not a compatibility clearance for distributing the combined GPL-2.0-only binary; the Apache-2.0 compatibility issue must be resolved before distribution. See the [GNU license list](https://www.gnu.org/licenses/license-list.html#apache2). `clang-sys` remains a build dependency and is not included among normal runtime edges below.
+The normal dependency graph now includes Apache-2.0-only `sync_wrapper` as well as mandatory `Apache-2.0` components in `ring` and `aws-lc-sys`. The earlier curl-based dependency separation no longer applies. This inventory records declared licenses, not a compatibility clearance for distributing the combined GPL-2.0-only binary; the Apache-2.0 compatibility issue must be resolved before distribution. See the [GNU license list](https://www.gnu.org/licenses/license-list.html#apache2). `clang-sys` remains a build dependency and is not included among normal runtime edges below.
 
 The table was generated from `cargo metadata --locked --filter-platform TARGET --format-version 1`, traversing normal dependency edges from `anisette-server`, for x86_64-unknown-linux-gnu, aarch64-unknown-linux-gnu, aarch64-apple-darwin, and x86_64-pc-windows-msvc. Build/dev edges are excluded; proc macros reached through normal edges are included. Feature unification can include test-only features, so this is a conservative inventory rather than a linker map. Individual copyright/license files in dependency source packages remain authoritative.
 
 Container base packages retain their own package licenses and are outside this Cargo table. Curl is used only by the image build to download assets. Apple binaries remain proprietary; bundling them grants no redistribution rights. Source provenance and retained notices are recorded in [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md).
 
-Cargo.lock SHA-256: `43313ceaa278ee404a360ca2115b28ff26d53ca6715d38dca0779eadc3521b65`.
+Cargo.lock SHA-256: `c5b870aecea3fb2c667a9114f9bec060e1da61e5c008840b8fc6e3650a606da1`.
 
 | Package | Version | Declared SPDX | Normal dependency targets |
 | --- | --- | --- | --- |
@@ -40,6 +40,7 @@ Cargo.lock SHA-256: `43313ceaa278ee404a360ca2115b28ff26d53ca6715d38dca0779eadc35
 | core-foundation | 0.10.1 | MIT OR Apache-2.0 | macOS ARM64 |
 | core-foundation-sys | 0.8.7 | MIT OR Apache-2.0 | macOS ARM64 |
 | cpufeatures | 0.3.2 | MIT OR Apache-2.0 | Linux AMD64, Linux ARM64, macOS ARM64, Windows x64 |
+| crc32fast | 1.5.6 | MIT OR Apache-2.0 | Linux AMD64, Linux ARM64, macOS ARM64, Windows x64 |
 | crypto-common | 0.2.2 | MIT OR Apache-2.0 | Linux AMD64, Linux ARM64, macOS ARM64, Windows x64 |
 | data-encoding | 2.11.1 | MIT | Linux AMD64, Linux ARM64, macOS ARM64, Windows x64 |
 | deranged | 0.5.9 | MIT OR Apache-2.0 | Linux AMD64, Linux ARM64, macOS ARM64, Windows x64 |

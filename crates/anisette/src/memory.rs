@@ -28,7 +28,7 @@ impl MemoryError {
 
 #[derive(Debug)]
 pub struct Heap {
-    // Free ranges are keyed by start and store the exclusive end.
+    // Index free [start, end) ranges so first-fit allocation skips live blocks.
     free: BTreeMap<u64, u64>,
     used: BTreeMap<u64, Allocation>,
 }
@@ -149,5 +149,20 @@ mod tests {
         assert!(h.release(0x1001).is_err());
         h.release(0x1000).unwrap();
         assert!(h.release(0x1000).is_err());
+    }
+    #[test]
+    fn rejects_non_power_of_two_alignment_tracks_zero_size_and_coalesces_middle() {
+        use super::MemoryError;
+        let mut h = Heap::new(0x1000, 0x100).unwrap();
+        assert_eq!(h.allocate(16, 0), Err(MemoryError::InvalidAlignment));
+        assert_eq!(h.allocate(16, 3), Err(MemoryError::InvalidAlignment));
+        let a = h.allocate(0, 16).unwrap();
+        assert_eq!(h.requested_size(a), Some(0));
+        let b = h.allocate(32, 16).unwrap();
+        let c = h.allocate(32, 16).unwrap();
+        h.release(a).unwrap();
+        h.release(c).unwrap();
+        h.release(b).unwrap();
+        assert_eq!(h.allocate(0x100, 16).unwrap(), 0x1000);
     }
 }

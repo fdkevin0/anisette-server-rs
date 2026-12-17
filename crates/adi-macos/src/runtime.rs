@@ -2,7 +2,7 @@
 // Memory layout and import model adapted from os-findmy-e macOS-ADI-emulator/harness.py.
 use crate::{Binary, Error, xpc};
 use anisette::guest;
-use std::{collections::BTreeMap, rc::Rc};
+use std::collections::{BTreeMap, btree_map::Entry};
 use unicorn_engine::{
     RegisterX86 as Reg, uc_error,
     unicorn_const::{Arch, Mode, Prot},
@@ -42,7 +42,7 @@ const DATA_SYMBOLS: &[&str] = &[
 
 #[derive(Default)]
 pub(crate) struct Env {
-    pub cells: BTreeMap<String, u64>,
+    pub cells: BTreeMap<&'static str, u64>,
     pub arena: Arena,
     pub listener_block: Option<u64>,
     pub peer_block: Option<u64>,
@@ -130,28 +130,25 @@ impl Runtime {
         let mut addresses = BTreeMap::new();
         for binding in &binary.image().bindings {
             let name = binding.symbol.trim_start_matches('_');
-            if !addresses.contains_key(name) {
-                let offset = addresses.len() as u64 * 16;
+            if let Entry::Vacant(slot) = addresses.entry(name) {
+                // Data and function imports share the same slot numbering in all three regions.
+                let object = cpu.get_data_mut().os.arena.object(16)?;
+                let offset = object - OBJECT;
                 if offset >= STUB_SIZE {
                     return Err(Error::Execution("too many imports"));
                 }
-                let address = if DATA_SYMBOLS.contains(&name) {
-                    let cell = DATA + offset;
-                    cpu.mem_write(cell, &(OBJECT + offset).to_le_bytes())?;
-                    cpu.get_data_mut().os.cells.insert(name.to_owned(), cell);
-                    cell
+                if let Some(&key) = DATA_SYMBOLS.iter().find(|&&key| key == name) {
+                    let cell = *slot.insert(DATA + offset);
+                    cpu.mem_write(cell, &object.to_le_bytes())?;
+                    cpu.get_data_mut().os.cells.insert(key, cell);
                 } else {
-                    let address = STUB + offset;
+                    let address = *slot.insert(STUB + offset);
                     symbols.insert(address, name.to_owned());
-                    address
-                };
-                addresses.insert(name, address);
+                }
             }
             let address = addresses[name].wrapping_add_signed(binding.addend);
             cpu.mem_write(binding.address, &address.to_le_bytes())?;
         }
-        let arena = &mut cpu.get_data_mut().os.arena;
-        arena.object(addresses.len() as u64 * 16)?;
         guest::bind(&mut cpu, STUB, STUB_SIZE, symbols.into(), import)?;
         Ok(Self { cpu })
     }
@@ -192,12 +189,12 @@ impl Runtime {
             xpc::object(&mut self.cpu, message).and_then(|msg| self.invoke_block(block, msg));
         let reply = std::mem::replace(&mut self.cpu.get_data_mut().os.arena, saved).reply;
         result?;
-        let mut reply = Rc::unwrap_or_clone(reply.ok_or("missing XPC reply")?);
+        let mut reply = xpc::Dictionary::unwrap_or_clone(reply.ok_or("missing XPC reply")?);
         reply.remove("data").ok_or("missing ADI reply data".into())
     }
 }
 pub(crate) fn read_u64(cpu: &Cpu<'_>, address: u64) -> Result<u64, Error> {
-    Ok(u64::from_le_bytes(anisette::guest::read(cpu, address)?))
+    Ok(u64::from_le_bytes(guest::read(cpu, address)?))
 }
 fn import(cpu: &mut Cpu<'_>, name: &str) -> Result<Option<u64>, Error> {
     let args @ [a, b, c, ..]: [u64; 6] = guest::arguments(cpu)?;
@@ -243,19 +240,20 @@ fn import(cpu: &mut Cpu<'_>, name: &str) -> Result<Option<u64>, Error> {
             0
         }
         "mmap" => {
+            if b == 0 {
+                return Err("invalid mmap length".into());
+            }
             let rounded = b.checked_next_multiple_of(4096).ok_or("mmap overflow")?;
             let p = cpu.get_data_mut().heap.allocate(rounded, 4096)?;
             cpu.mem_write(p, &vec![0; rounded as usize])?;
             p
         }
         "gettimeofday" => {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
+            let now = std::time::UNIX_EPOCH
+                .elapsed()
                 .map_err(|_| "host clock before epoch")?;
-            if a != 0 {
-                cpu.mem_write(a, &now.as_secs().to_le_bytes())?;
-                cpu.mem_write(a + 8, &u64::from(now.subsec_micros()).to_le_bytes())?;
-            }
+            let tv = [now.as_secs(), u64::from(now.subsec_micros())];
+            guest::optional_write(cpu, a, tv.map(u64::to_le_bytes).as_flattened())?;
             0
         }
         "malloc" => cpu.get_data_mut().heap.allocate(a, 16)?,

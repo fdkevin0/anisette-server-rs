@@ -2,6 +2,7 @@
 mod elf;
 mod runtime;
 use anisette::binary::{MAX_BINARY_BYTES, read_binary, verify_sha256};
+use anisette::protocol::ClientInfo;
 pub use runtime::Runtime;
 use std::path::Path;
 
@@ -19,21 +20,12 @@ pub const FILES: [(&str, &str); 2] = [
 pub const CLIENT_INFO: &str =
     "<arm64-v8a><Android; 14; 34><com.apple.AuthKit/1 (com.apple.android.music/4.9.6)>";
 pub const USER_AGENT: &str = "akd/1.0 CFNetwork/978.0.7 Darwin/18.7.0";
+pub const PROFILE: ClientInfo<'static> = ClientInfo {
+    client_info: CLIENT_INFO,
+    user_agent: USER_AGENT,
+};
 
-#[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
-pub enum Error {
-    #[error("{0}")]
-    Invalid(&'static str),
-    #[error("could not read ADI binary: {0}")]
-    Io(#[from] std::io::Error),
-    #[error("ADI operation failed: {0}")]
-    Adi(i32),
-    #[error("emulation failed: {0}")]
-    Unicorn(#[from] unicorn_engine::uc_error),
-    #[error("unsupported import: {0}")]
-    UnsupportedImport(String),
-}
+anisette::guest_error!(Error::Invalid);
 #[derive(Debug)]
 pub struct Libraries {
     images: [elf::Image; 2],
@@ -68,28 +60,7 @@ impl Libraries {
 }
 #[cfg(test)]
 mod tests {
-    use super::{Error, FILES, Libraries};
-    #[test]
-    fn errors_preserve_causes_and_diagnostics() {
-        use std::error::Error as _;
-        let error = Error::Io(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            "test permission denied",
-        ));
-        assert_eq!(
-            error.source().unwrap().to_string(),
-            "test permission denied"
-        );
-        assert!(error.to_string().contains("test permission denied"));
-        assert!(Error::Adi(-45061).to_string().contains("-45061"));
-        assert!(
-            Error::UnsupportedImport("test_symbol".into())
-                .to_string()
-                .contains("test_symbol")
-        );
-        let error = Error::Unicorn(unicorn_engine::unicorn_const::uc_error::ARG);
-        assert!(error.source().is_some());
-    }
+    use super::{FILES, Libraries};
     #[test]
     fn rejects_unknown_build_before_parsing() {
         assert!(Libraries::verify(&[0; 32], FILES[0].1).is_err());

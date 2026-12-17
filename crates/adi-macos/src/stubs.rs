@@ -9,9 +9,15 @@ pub(crate) fn cstr(cpu: &Cpu<'_>, address: u64) -> Result<String, Error> {
 pub(crate) fn call(cpu: &mut Cpu<'_>, name: &str, [a, b, c]: [u64; 3]) -> Result<u64, Error> {
     let result = match name {
         "error" => Ok(cpu.get_data().os.errno),
-        "open" => {
+        "open" | "mkdir" | "unlink" | "chmod" => {
             let path = cstr(cpu, a)?;
-            cpu.get_data_mut().os.fs.open(path, b)
+            let fs = &mut cpu.get_data_mut().os.fs;
+            match name {
+                "open" => fs.open(path, b),
+                "mkdir" => fs.mkdir(path).map(|()| 0),
+                "unlink" => fs.unlink(&path).map(|()| 0),
+                _ => fs.exists(&path).then_some(0).ok_or(2),
+            }
         }
         "close" => cpu.get_data_mut().os.fs.close(a).map(|()| 0),
         "read" => {
@@ -48,36 +54,14 @@ pub(crate) fn call(cpu: &mut Cpu<'_>, name: &str, [a, b, c]: [u64; 3]) -> Result
             cpu.mem_write(b, &bytes)?;
             Ok(0)
         }
-        "mkdir" => {
-            let path = cstr(cpu, a)?;
-            cpu.get_data_mut().os.fs.mkdir(path).map(|()| 0)
-        }
-        "unlink" => {
-            let path = cstr(cpu, a)?;
-            cpu.get_data_mut().os.fs.unlink(&path).map(|()| 0)
-        }
-        "chmod" => {
-            let path = cstr(cpu, a)?;
-            cpu.get_data().os.fs.exists(&path).then_some(0).ok_or(2)
-        }
-        "fchmod"
-        | "fcntl"
-        | "lockf"
-        | "notify_post"
-        | "CFErrorGetCode"
-        | "CFErrorGetDomain"
-        | "CSBackupIsItemExcluded" => Ok(0),
-        "CFFileSecuritySetMode" | "CSBackupSetItemExcluded" | "CFURLSetResourcePropertyForKey" => {
-            Ok(1)
-        }
+        "fchmod" | "fcntl" | "lockf" | "notify_post" => Ok(0),
         "gethostuuid" => {
             let uuid = cpu.get_data().os.host_uuid;
             cpu.mem_write(a, &uuid)?;
             Ok(0)
         }
         "getenv" => {
-            let name = cstr(cpu, a)?;
-            let value = match name.as_str() {
+            let value = match cstr(cpu, a)?.as_str() {
                 "HOME" => "/Users/aditest\0",
                 "USER" => "aditest\0",
                 "TMPDIR" => "/tmp/\0",

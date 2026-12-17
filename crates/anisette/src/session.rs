@@ -4,7 +4,7 @@ use crate::protocol::{
     StartMessage, decode_binary, parse_message,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::fmt;
 
 /// Backends must bound execution and clean up partial starts on error.
@@ -47,18 +47,15 @@ pub struct Session<B: ProvisioningContext> {
 
 impl<B: ProvisioningContext> fmt::Debug for Session<B> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let phase = match self.phase {
-            Phase::Identifier => "Identifier",
-            Phase::Active(_, Step::Start) => "Start",
-            Phase::Active(_, Step::End) => "End",
-            Phase::Closed => "Closed",
+        let (phase, pending) = match self.phase {
+            Phase::Identifier => ("Identifier", false),
+            Phase::Active(_, Step::Start) => ("Start", false),
+            Phase::Active(_, Step::End) => ("End", true),
+            Phase::Closed => ("Closed", false),
         };
         f.debug_struct("Session")
             .field("phase", &format_args!("{phase}"))
-            .field(
-                "pending",
-                &matches!(self.phase, Phase::Active(_, Step::End)),
-            )
+            .field("pending", &pending)
             .finish_non_exhaustive()
     }
 }
@@ -71,10 +68,6 @@ impl<B: ProvisioningContext> Default for Session<B> {
     }
 }
 
-fn reply_value(message: ServerMessage<'_>) -> Value {
-    serde_json::to_value(message).expect("ServerMessage serializes")
-}
-
 impl<B: ProvisioningContext> Session<B> {
     #[must_use]
     pub fn new() -> Self {
@@ -83,7 +76,7 @@ impl<B: ProvisioningContext> Session<B> {
 
     #[must_use]
     pub fn initial_message() -> Value {
-        reply_value(ServerMessage::GiveIdentifier)
+        json!(ServerMessage::GiveIdentifier)
     }
 
     #[must_use]
@@ -99,7 +92,12 @@ impl<B: ProvisioningContext> Session<B> {
     {
         let start_error = |message| ServerMessage::StartProvisioningError { message };
         let end_error = |message| ServerMessage::EndProvisioningError { message };
-        let encoded;
+        let field = |value: &str| decode_binary(value, MAX_FIELD_BYTES);
+        let encode = |bytes: Vec<u8>| {
+            (1..=MAX_STATE_BYTES)
+                .contains(&bytes.len())
+                .then(|| STANDARD.encode(bytes))
+        };
         let reply = match &mut self.phase {
             Phase::Closed => return None,
             Phase::Identifier => {
@@ -112,11 +110,10 @@ impl<B: ProvisioningContext> Session<B> {
                     return self.fail(start_error("backend initialization failed"));
                 };
                 self.phase = Phase::Active(backend, Step::Start);
-                ServerMessage::GiveStartProvisioningData
+                json!(ServerMessage::GiveStartProvisioningData)
             }
             Phase::Active(backend, step @ Step::Start) => {
-                let Ok(spim) = parse_message::<StartMessage>(bytes)
-                    .and_then(|m| decode_binary(&m.spim, MAX_FIELD_BYTES))
+                let Ok(spim) = parse_message::<StartMessage>(bytes).and_then(|m| field(&m.spim))
                 else {
                     return self.fail(start_error("invalid provisioning data"));
                 };
@@ -125,20 +122,15 @@ impl<B: ProvisioningContext> Session<B> {
                 };
                 // A successful start needs cancellation even if its output is invalid.
                 *step = Step::End;
-                if cpim.is_empty() || cpim.len() > MAX_STATE_BYTES {
+                let Some(cpim) = encode(cpim) else {
                     return self.fail(start_error("invalid backend output"));
-                }
-                encoded = STANDARD.encode(cpim);
-                ServerMessage::GiveEndProvisioningData { cpim: &encoded }
+                };
+                json!(ServerMessage::GiveEndProvisioningData { cpim: &cpim })
             }
             Phase::Active(backend, Step::End) => {
-                let Ok((ptm, tk, routing)) = parse_message::<EndMessage>(bytes).and_then(|m| {
-                    Ok((
-                        decode_binary(&m.ptm, MAX_FIELD_BYTES)?,
-                        decode_binary(&m.tk, MAX_FIELD_BYTES)?,
-                        m.routing,
-                    ))
-                }) else {
+                let Ok((ptm, tk, routing)) = parse_message::<EndMessage>(bytes)
+                    .and_then(|m| Ok((field(&m.ptm)?, field(&m.tk)?, m.routing)))
+                else {
                     return self.fail(end_error("invalid provisioning data"));
                 };
                 let Ok(state) = backend.finish(&ptm, &tk, routing) else {
@@ -146,14 +138,13 @@ impl<B: ProvisioningContext> Session<B> {
                 };
                 // Finish consumes the native handle before state validation.
                 self.phase = Phase::Closed;
-                if state.is_empty() || state.len() > MAX_STATE_BYTES {
-                    return Some(reply_value(end_error("invalid backend output")));
-                }
-                encoded = STANDARD.encode(state);
-                ServerMessage::ProvisioningSuccess { adi_pb: &encoded }
+                let Some(adi_pb) = encode(state) else {
+                    return self.fail(end_error("invalid backend output"));
+                };
+                json!(ServerMessage::ProvisioningSuccess { adi_pb: &adi_pb })
             }
         };
-        Some(reply_value(reply))
+        Some(reply)
     }
 
     pub fn timeout(&mut self) -> Option<Value> {
@@ -174,7 +165,7 @@ impl<B: ProvisioningContext> Session<B> {
 
     fn fail(&mut self, message: ServerMessage<'_>) -> Option<Value> {
         self.close();
-        Some(reply_value(message))
+        Some(json!(message))
     }
 }
 

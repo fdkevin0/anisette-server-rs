@@ -2,7 +2,7 @@
 use sha2::{Digest, Sha256};
 use std::{
     fs::File,
-    io::{Read, Write},
+    io::{self, Read, Write},
     path::Path,
     process::{Command, Stdio},
     time::{Duration, Instant},
@@ -12,9 +12,10 @@ const INSTALLER_HASH: &str = "221a24203f6182b7dc0e18055b1e9338a0c3c992c7fefe6b3b
 const MSI_SIZE: u64 = 174_817_280;
 const MSI_HASH: &str = "b28e7b53865c5dc7c3fd48d707ee5c95dc2f51dd2e696a023bbb7c50a449f6f3";
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-fn verified_copy(source: &Path, output: &mut File, size: u64, hash: &str) -> Result<()> {
+fn verified_copy(source: &Path, mut output: impl Write, size: u64, hash: &str) -> Result<()> {
     let input = File::open(source)?;
-    if !input.metadata()?.is_file() || input.metadata()?.len() != size {
+    let metadata = input.metadata()?;
+    if !metadata.is_file() || metadata.len() != size {
         return Err("unrecognized asset size or type".into());
     }
     let mut input = input.take(size + 1);
@@ -33,18 +34,13 @@ fn verified_copy(source: &Path, output: &mut File, size: u64, hash: &str) -> Res
         digest.update(&buffer[..n]);
         output.write_all(&buffer[..n])?;
     }
-    let actual = digest
-        .finalize()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect::<String>();
+    let actual = data_encoding::HEXLOWER.encode(&digest.finalize());
     if count != size || actual != hash {
         return Err("unrecognized asset hash".into());
     }
     Ok(())
 }
-fn extract(archive: &Path, entry: &str, output: &Path, limit: u64) -> Result<()> {
-    let file = File::create_new(output)?;
+fn extract(archive: &Path, entry: &str, file: &File, limit: u64) -> Result<()> {
     let mut child = Command::new("7z")
         .arg("e")
         .arg("-so")
@@ -57,15 +53,13 @@ fn extract(archive: &Path, entry: &str, output: &Path, limit: u64) -> Result<()>
     let started = Instant::now();
     let result = (|| -> Result<()> {
         loop {
+            let status = child.try_wait()?;
             if file.metadata()?.len() > limit {
                 return Err("extracted asset exceeds size limit".into());
             }
-            if let Some(status) = child.try_wait()? {
+            if let Some(status) = status {
                 if !status.success() {
                     return Err("7z extraction failed".into());
-                }
-                if file.metadata()?.len() > limit {
-                    return Err("extracted asset exceeds size limit".into());
                 }
                 return Ok(());
             }
@@ -85,43 +79,27 @@ fn import(installer: &Path, destination: &Path) -> Result<()> {
     if destination.try_exists()? || destination.symlink_metadata().is_ok() {
         return Err("destination must not exist".into());
     }
-    let temp = tempfile::tempdir()?;
-    let verified = temp.path().join("verified.exe");
-    verified_copy(
-        installer,
-        &mut File::create_new(&verified)?,
-        INSTALLER_SIZE,
-        INSTALLER_HASH,
-    )?;
-    let msi = temp.path().join("iTunes64.msi");
-    extract(&verified, "iTunes64.msi", &msi, MSI_SIZE)?;
-    let verified_msi = temp.path().join("verified.msi");
-    verified_copy(
-        &msi,
-        &mut File::create_new(&verified_msi)?,
-        MSI_SIZE,
-        MSI_HASH,
-    )?;
-    let dll = temp.path().join("CoreADI.dll");
-    extract(
-        &verified_msi,
-        "fil69B791D2E52CAEC1073A4E4246665479",
-        &dll,
-        1_720_672,
-    )?;
-    adi_windows::Binary::open(&dll)?;
+    let installer_copy = tempfile::Builder::new().suffix(".exe").tempfile()?;
+    verified_copy(installer, &installer_copy, INSTALLER_SIZE, INSTALLER_HASH)?;
+    let installer_copy = installer_copy.into_temp_path();
+    let msi = tempfile::Builder::new().suffix(".msi").tempfile()?;
+    extract(&installer_copy, "iTunes64.msi", msi.as_file(), MSI_SIZE)?;
+    let msi = msi.into_temp_path();
+    verified_copy(&msi, io::sink(), MSI_SIZE, MSI_HASH)?;
     let parent = destination
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let mut output = tempfile::NamedTempFile::new_in(parent)?;
-    verified_copy(
-        &dll,
-        output.as_file_mut(),
+    let output = tempfile::NamedTempFile::new_in(parent)?;
+    extract(
+        &msi,
+        "fil69B791D2E52CAEC1073A4E4246665479",
+        output.as_file(),
         1_720_672,
-        adi_windows::BINARY_SHA256,
     )?;
     output.as_file().sync_all()?;
+    let output = output.into_temp_path();
+    adi_windows::Binary::open(&output)?;
     output.persist_noclobber(destination).map_err(|e| e.error)?;
     #[cfg(unix)]
     File::open(parent)?.sync_all()?;

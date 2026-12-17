@@ -21,15 +21,15 @@ pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + S
 fn field<'a>(v: &'a Value, key: &str) -> Result<&'a Value> {
     v.as_dictionary()
         .and_then(|d| d.get(key))
-        .ok_or("missing plist field".into())
+        .ok_or_else(|| "missing plist field".into())
 }
 fn string<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
     field(v, key)?
         .as_string()
-        .ok_or("expected plist string".into())
+        .ok_or_else(|| "expected plist string".into())
 }
 const MAX_RESPONSE: usize = 1024 * 1024;
-fn response(request: RequestBuilder, stage: &str) -> Result<Value> {
+fn response(request: RequestBuilder, stage: &str, key: &str) -> Result<Value> {
     let response = request.send().map_err(|error| {
         let kind = if error.is_timeout() {
             "timed out"
@@ -52,7 +52,10 @@ fn response(request: RequestBuilder, stage: &str) -> Result<Value> {
         return Err(format!("Apple {stage} response too large").into());
     }
     Value::from_reader(Cursor::new(bytes))
-        .map_err(|error| format!("Apple {stage} invalid plist: {error}").into())
+        .map_err(|error| format!("Apple {stage} invalid plist: {error}"))?
+        .into_dictionary()
+        .and_then(|mut root| root.remove(key))
+        .ok_or_else(|| "missing plist field".into())
 }
 fn endpoint(raw: &str) -> Result<url::Url> {
     let url = url::Url::parse(raw)?;
@@ -73,26 +76,23 @@ fn post(client: &Client, url: url::Url, request: Dictionary, stage: &str) -> Res
     ]));
     let mut bytes = vec![];
     root.to_writer_xml(&mut bytes)?;
-    let value = response(
+    let response = response(
         client
             .post(url)
             .header("X-Apple-I-Client-Time", client_time()?)
             .body(bytes),
         stage,
+        "Response",
     )?;
-    let response = field(&value, "Response")?;
-    let status = field(response, "Status")?;
+    let status = field(&response, "Status")?;
     if field(status, "ec")?.as_signed_integer() != Some(0) {
         return Err(format!("Apple {stage} device provisioning rejected").into());
     }
-    Ok(response.clone())
+    Ok(response)
 }
 #[must_use]
 pub fn local_user_id(identifier: [u8; 16]) -> String {
-    Sha256::digest(identifier)
-        .iter()
-        .map(|b| format!("{b:02X}"))
-        .collect()
+    data_encoding::HEXUPPER.encode(&Sha256::digest(identifier))
 }
 /// Formats the current UTC time for Apple request headers.
 ///
@@ -127,7 +127,7 @@ pub const DEFAULT_SERIAL: &str = "0";
 pub const DEFAULT_CLIENT_APP_NAME: &str = "Setup";
 
 /// Static fields accepted by the Apple device exchange.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct ProvisioningHeaders<'a> {
     pub profile: ClientInfo<'a>,
     pub serial: &'a str,
@@ -194,14 +194,14 @@ impl Exchange {
             .redirect(redirect::Policy::none())
             .http1_only()
             .build()?;
-        let bag = response(
+        let urls = response(
             client.get("https://gsa.apple.com/grandslam/GsService2/lookup"),
             "lookup",
+            "urls",
         )?;
-        let urls = field(&bag, "urls")?;
         let start = post(
             &client,
-            string(urls, "midStartProvisioning").and_then(endpoint)?,
+            endpoint(string(&urls, "midStartProvisioning")?)?,
             Dictionary::new(),
             "start provisioning",
         )?;
@@ -209,7 +209,7 @@ impl Exchange {
         Ok((
             Self {
                 client,
-                finish_url: string(urls, "midFinishProvisioning").and_then(endpoint)?,
+                finish_url: endpoint(string(&urls, "midFinishProvisioning")?)?,
             },
             spim,
         ))
@@ -231,15 +231,33 @@ impl Exchange {
         let value = field(&finish, "X-Apple-I-MD-RINFO")?;
         let routing = value
             .as_unsigned_integer()
-            .or_else(|| value.as_string()?.parse().ok())
-            .filter(|n| *n != 0)
-            .ok_or("invalid routing")?;
+            .and_then(std::num::NonZeroU64::new)
+            .or_else(|| crate::protocol::parse_decimal_routing(value.as_string()?))
+            .ok_or("invalid routing")?
+            .get();
         Ok(FinishData {
             ptm: decode_binary(string(&finish, "ptm")?, MAX_FIELD_BYTES)?,
             tk: decode_binary(string(&finish, "tk")?, MAX_FIELD_BYTES)?,
             routing,
         })
     }
+}
+
+// The three native APIs share these calls but have distinct runtime and error types.
+// Only a successful native finish consumes the handle. Routing happens after that.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! finish_exchange {
+    ($runtime:ident, $session:ident, $result:expr) => {
+        $result
+            .and_then(|data| {
+                $runtime.finish_provisioning($session, &data.ptm, &data.tk)?;
+                ::core::result::Result::Ok(data.routing)
+            })
+            .inspect_err(|_| {
+                let _ = $runtime.cancel_provisioning($session);
+            })
+    };
 }
 
 #[cfg(test)]

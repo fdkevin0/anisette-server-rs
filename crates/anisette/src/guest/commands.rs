@@ -4,7 +4,7 @@ use super::{Cpu, Guest, Stop, invoke, read};
 use crate::protocol::{
     ADI_ERR_NOT_PROVISIONED, DSID, MAX_FIELD_BYTES, MAX_STATE_BYTES, OP_CANCEL_PROVISIONING,
     OP_FINISH_PROVISIONING, OP_FREE, OP_GET_ROUTING, OP_IS_PROVISIONED, OP_REQUEST_OTP,
-    OP_SET_ROUTING, OP_START_PROVISIONING,
+    OP_SET_ROUTING, OP_START_PROVISIONING, valid_adi_fields,
 };
 use Arg::{U32, U64};
 use std::{collections::BTreeMap, io::Write};
@@ -14,6 +14,7 @@ enum Arg {
     U64(u64),
 }
 
+#[derive(Clone, Copy, Debug)]
 pub enum Library<'a> {
     Android {
         services: &'a BTreeMap<String, u64>,
@@ -22,6 +23,9 @@ pub enum Library<'a> {
     Windows(u64),
 }
 
+/// Scratch layout requirements:
+/// - Windows maps at least `0x40000 + 32` bytes at `SCRATCH` (with `SCRATCH + 4096` for CoreADI params).
+/// - Android maps `INPUT` through `INPUT + 2 * MAX_FIELD_BYTES + 64` for inputs and output cells.
 pub trait Native: Guest {
     const SCRATCH: u64;
     const INPUT: u64 = Self::SCRATCH + 0x10000;
@@ -68,10 +72,8 @@ fn operation<G: Native, const N: usize>(
     // GPL-2.0-only framing reference: os-findmy-e native/adi-core/src/adi.rs.
     const MAX_FRAME: usize = 8 + 1024;
     let mut request = [0; 2048];
-    request[3] = 1;
-    request[7] = 1;
-    let mut body = &mut request[8..MAX_FRAME];
-    for arg in args {
+    let mut body = &mut request[..MAX_FRAME];
+    for arg in [U32(1), U32(1)].into_iter().chain(args) {
         match arg {
             U32(n) => body.write_all(&n.to_be_bytes()),
             U64(n) => body.write_all(&n.to_be_bytes()),
@@ -102,6 +104,9 @@ fn checked<G: Native, const N: usize>(
 
 // Output cells follow two maximum-sized inputs. The native ABIs use different strides.
 fn cells<G: Native, const N: usize>(cpu: &mut Cpu<'_, G>) -> Result<[u64; N], G::Error> {
+    const {
+        assert!(N <= 4, "cells supports at most 4 output slots");
+    }
     let (out, step) = match cpu.get_data().os.library() {
         Library::Android { .. } => (G::INPUT + 2 * MAX_FIELD_BYTES as u64, 16),
         Library::Windows(_) => (G::SCRATCH + 0x40000, 8),
@@ -124,6 +129,8 @@ fn output<G: Native>(cpu: &Cpu<'_, G>, ptr: u64, size: u64) -> Result<(u64, Vec<
     Ok((ptr, cpu.mem_read_as_vec(ptr, len)?))
 }
 
+/// Initializes the Windows CoreADI dispatcher (Windows-only operation).
+///
 /// # Errors
 /// Returns a guest fault or rejected dispatcher status.
 pub fn initialize<G: Native>(cpu: &mut Cpu<'_, G>) -> Result<i32, G::Error> {
@@ -145,23 +152,18 @@ fn inputs<G: Native, const N: usize>(
     fields: [&[u8]; N],
     error: &'static str,
 ) -> Result<[(Arg, Arg); N], G::Error> {
-    if fields
-        .iter()
-        .any(|s| s.is_empty() || s.len() > MAX_FIELD_BYTES)
-    {
-        return Err(match cpu.get_data().os.library() {
+    if !valid_adi_fields(&fields) {
+        let message = match cpu.get_data().os.library() {
             Library::Android { .. } => error,
             Library::Windows(_) => "invalid ADI input size",
-        }
-        .into());
+        };
+        return Err(message.into());
     }
-    let slots: [u64; N] = std::array::from_fn(|i| G::INPUT + (i * MAX_FIELD_BYTES) as u64);
-    for (addr, data) in slots.into_iter().zip(fields) {
-        cpu.mem_write(addr, data)?;
+    let slots = std::array::from_fn(|i| (G::INPUT + (i * MAX_FIELD_BYTES) as u64, fields[i]));
+    for (ptr, data) in slots {
+        cpu.mem_write(ptr, data)?;
     }
-    Ok(std::array::from_fn(|i| {
-        (U64(slots[i]), U32(fields[i].len() as u32))
-    }))
+    Ok(slots.map(|(ptr, data)| (U64(ptr), U32(data.len() as u32))))
 }
 
 /// # Errors
@@ -172,14 +174,23 @@ pub fn start<G: Native>(cpu: &mut Cpu<'_, G>, spim: &[u8]) -> Result<(Vec<u8>, u
     let args = [U64(DSID as u64), spim, size, U64(out), U64(len), U64(id)];
     checked(cpu, OP_START_PROVISIONING, args)?;
     let handle = u32::from_le_bytes(read(cpu, id)?);
-    output(cpu, out, len)
-        .and_then(|(ptr, bytes)| {
-            checked(cpu, OP_FREE, [U64(ptr)])?;
-            Ok((bytes, handle))
-        })
-        .inspect_err(|_| {
+    let (ptr, bytes) = match output(cpu, out, len) {
+        Ok(pair) => pair,
+        Err(error) => {
+            if let Ok(ptr) = read(cpu, out).map(u64::from_le_bytes)
+                && ptr != 0
+            {
+                let _ = checked(cpu, OP_FREE, [U64(ptr)]);
+            }
             let _ = cancel(cpu, handle);
-        })
+            return Err(error);
+        }
+    };
+    if let Err(error) = checked(cpu, OP_FREE, [U64(ptr)]) {
+        let _ = cancel(cpu, handle);
+        return Err(error);
+    }
+    Ok((bytes, handle))
 }
 
 /// # Errors
@@ -208,9 +219,21 @@ pub fn otp<G: Native>(cpu: &mut Cpu<'_, G>) -> Result<(Vec<u8>, Vec<u8>), G::Err
     let args = [U64(DSID as u64), U64(mid), U64(ml), U64(otp), U64(ol)];
     checked(cpu, OP_REQUEST_OTP, args)?;
     let (mp, m) = output(cpu, mid, ml)?;
-    let (op, o) = output(cpu, otp, ol)?;
-    checked(cpu, OP_FREE, [U64(mp)])?;
-    checked(cpu, OP_FREE, [U64(op)])?;
+    let (op, o) = match output(cpu, otp, ol) {
+        Ok(pair) => pair,
+        Err(error) => {
+            let _ = checked(cpu, OP_FREE, [U64(mp)]);
+            if let Ok(ptr) = read(cpu, otp).map(u64::from_le_bytes)
+                && ptr != 0
+            {
+                let _ = checked(cpu, OP_FREE, [U64(ptr)]);
+            }
+            return Err(error);
+        }
+    };
+    let first = checked(cpu, OP_FREE, [U64(mp)]);
+    let second = checked(cpu, OP_FREE, [U64(op)]);
+    first.and(second)?;
     Ok((m, o))
 }
 
@@ -242,13 +265,13 @@ macro_rules! direct_adi {
             /// Checks whether the selected device has completed provisioning.
             $provisioned() -> bool = provisioned;
             /// Starts provisioning and returns CPIM with its pending session handle.
-            start_provisioning(spim: &[u8]) -> (Vec<u8>, u32) = start;
+            start_provisioning(spim: &[u8]) -> (::std::vec::Vec<u8>, u32) = start;
             /// Completes the pending session using Apple provisioning data.
             finish_provisioning(session: u32, ptm: &[u8], tk: &[u8]) -> () = finish;
             /// Cancels a pending native provisioning session.
             cancel_provisioning(session: u32) -> () = cancel;
             /// Returns the machine identifier and a fresh OTP without logging either.
-            request_otp() -> (Vec<u8>, Vec<u8>) = otp;
+            request_otp() -> (::std::vec::Vec<u8>, ::std::vec::Vec<u8>) = otp;
             /// Reads the routing value stored by the native backend.
             routing() -> u64 = routing;
             /// Stores a nonzero routing value in the native backend.
@@ -261,7 +284,7 @@ macro_rules! direct_adi {
             ///
             /// # Errors
             /// Returns an error for invalid data, ADI rejection or failed emulation.
-            pub fn $name(&mut self, $($arg: $ty),*) -> Result<$out, $error> {
+            pub fn $name(&mut self, $($arg: $ty),*) -> ::core::result::Result<$out, $error> {
                 $crate::guest::commands::$command(&mut self.cpu, $($arg),*)
             }
         )+

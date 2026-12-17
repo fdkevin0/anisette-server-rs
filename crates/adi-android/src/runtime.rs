@@ -97,10 +97,8 @@ impl Native for Env {
     const SCRATCH: u64 = SCRATCH;
     const ADI: fn(i32) -> Error = Error::Adi;
     fn library(&self) -> Library<'_> {
-        Library::Android {
-            services: &self.exports[0],
-            core: &self.exports[1],
-        }
+        let [services, core] = &self.exports;
+        Library::Android { services, core }
     }
 }
 impl Runtime {
@@ -142,7 +140,7 @@ impl Runtime {
         }
 
         let init = |cpu: &mut Cpu<'_>, name: &str, args: &[u64]| {
-            let exports = &libraries.images[0].exports;
+            let exports = &cpu.get_data().os.exports[0];
             let entry = *exports.get(name).ok_or("missing ADI export")?;
             match guest::invoke(cpu, entry, args, guest::Stop::Return)? as i32 {
                 0 => Ok(()),
@@ -174,23 +172,18 @@ fn text(cpu: &Cpu<'_>, ptr: u64) -> Result<String, Error> {
     String::from_utf8(bytes).map_err(|_| "invalid guest string".into())
 }
 fn size(n: u64) -> Result<usize, Error> {
-    if n > HEAP_SIZE {
-        Err("guest buffer too large".into())
-    } else {
-        Ok(n as usize)
-    }
+    (n <= HEAP_SIZE)
+        .then_some(n as usize)
+        .ok_or("guest buffer too large".into())
 }
 fn stat(cpu: &mut Cpu<'_>, is_dir: bool, ptr: u64) -> Result<u64, Error> {
-    let length = if is_dir {
-        4096
-    } else {
-        match &cpu.get_data().os.file.bytes {
-            Some(b) => b.len(),
-            None => return guest::syscall(cpu, ERRNO, Err(2)),
-        }
+    let (mode, length) = match (is_dir, &cpu.get_data().os.file.bytes) {
+        (true, _) => (0o040755u32, 4096),
+        (false, Some(bytes)) => (0o100644, bytes.len()),
+        (false, None) => return guest::syscall(cpu, ERRNO, Err(2)),
     };
     let mut bytes = [0u8; 128];
-    bytes[16..20].copy_from_slice(&(if is_dir { 16877u32 } else { 33188 }).to_le_bytes());
+    bytes[16..20].copy_from_slice(&mode.to_le_bytes());
     bytes[24..28].copy_from_slice(&33188u32.to_le_bytes());
     bytes[48..56].copy_from_slice(&(length as u64).to_le_bytes());
     // ADI requires a nonzero mtime; keep this virtual file metadata stable across restores.
@@ -208,10 +201,14 @@ fn import(cpu: &mut Cpu<'_>, name: &str) -> Result<u64, Error> {
         }
         "strncpy" => {
             let n = size(c)?;
-            let source = text(cpu, b)?;
-            let mut bytes = vec![0; n];
-            let len = source.len().min(n);
-            bytes[..len].copy_from_slice(&source.as_bytes()[..len]);
+            if n == 0 {
+                return Ok(a);
+            }
+            let mut bytes = match guest::cstr(cpu, b, n)? {
+                Some(bytes) => bytes,
+                None => cpu.mem_read_as_vec(b, n)?,
+            };
+            bytes.resize(n, 0);
             cpu.mem_write(a, &bytes)?;
             Ok(a)
         }
@@ -242,16 +239,12 @@ fn import(cpu: &mut Cpu<'_>, name: &str) -> Result<u64, Error> {
             getrandom::u32().map_err(|_| "host randomness failed")?,
         )),
         "gettimeofday" => {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
+            let now = std::time::UNIX_EPOCH
+                .elapsed()
                 .map_err(|_| "clock before epoch")?;
-            if a != 0 {
-                cpu.mem_write(a, &now.as_secs().to_le_bytes())?;
-                cpu.mem_write(a + 8, &u64::from(now.subsec_micros()).to_le_bytes())?;
-            }
-            if b != 0 {
-                cpu.mem_write(b, &[0; 8])?;
-            }
+            let tv = [now.as_secs(), u64::from(now.subsec_micros())];
+            guest::optional_write(cpu, a, tv.map(u64::to_le_bytes).as_flattened())?;
+            guest::optional_write(cpu, b, &[0; 8])?;
             Ok(0)
         }
         "lstat" | "open" | "chmod" | "mkdir" => match (name, text(cpu, a)?.as_str()) {
@@ -276,6 +269,7 @@ fn import(cpu: &mut Cpu<'_>, name: &str) -> Result<u64, Error> {
             }
             result.map(|bytes| bytes.len() as u64)
         }
+        "write" if c > MAX_STATE_BYTES as u64 => Err(27),
         "write" => {
             let bytes = cpu.mem_read_as_vec(b, size(c)?)?;
             let file = &mut cpu.get_data_mut().os.file;
@@ -296,7 +290,10 @@ fn import(cpu: &mut Cpu<'_>, name: &str) -> Result<u64, Error> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Env, Error, MAX_STATE_BYTES, Prot, Runtime, StateFile, guest};
+    use super::{
+        ERRNO, Env, Error, MAX_STATE_BYTES, Prot, Reg, Runtime, SCRATCH, SCRATCH_SIZE, StateFile,
+        guest, import, uc_error,
+    };
     #[test]
     fn virtual_state_enforces_handles_offsets_and_size() {
         let mut file = StateFile::default();
@@ -321,16 +318,100 @@ mod tests {
         assert_eq!(file.bytes.unwrap(), b"he!");
     }
 
-    #[test]
-    fn arm64_loop_stops_and_poisoned_runtime_cannot_continue() {
+    fn arm64() -> Runtime {
         let env = Env {
             exports: Default::default(),
             file: Default::default(),
         };
-        let mut cpu = guest::cpu(env, &[]).unwrap();
+        let mut cpu = guest::cpu(env, &[(SCRATCH, SCRATCH_SIZE)]).unwrap();
         cpu.mem_map(0x1000, 4096, Prot::ALL).unwrap();
-        cpu.mem_write(0x1000, &[0, 0, 0, 0x14]).unwrap();
-        let mut runtime = Runtime { cpu };
+        Runtime { cpu }
+    }
+
+    #[test]
+    fn strncpy_honors_length_non_utf8_and_page_boundaries() {
+        let mut runtime = arm64();
+        let cpu = &mut runtime.cpu;
+        let dst = SCRATCH;
+        let end_of_page = 0x1000 + 4096 - 4;
+        cpu.mem_write(end_of_page, b"\xff\xfeAB").unwrap();
+        cpu.mem_write(dst, b"XXXXXXXX").unwrap();
+
+        // Non-NUL, non-UTF-8 source bordering an unmapped page must not over-read.
+        cpu.reg_write(Reg::X0, dst).unwrap();
+        cpu.reg_write(Reg::X1, end_of_page).unwrap();
+        cpu.reg_write(Reg::X2, 4).unwrap();
+        assert_eq!(import(cpu, "strncpy").unwrap(), dst);
+        assert_eq!(cpu.mem_read_as_vec(dst, 8).unwrap(), b"\xff\xfeABXXXX");
+
+        // NUL before n pads remaining bytes with zero without touching bytes past NUL.
+        cpu.mem_write(0x1000, b"\xff\0\xfe\xfd").unwrap();
+        cpu.reg_write(Reg::X0, dst).unwrap();
+        cpu.reg_write(Reg::X1, 0x1000).unwrap();
+        cpu.reg_write(Reg::X2, 5).unwrap();
+        assert_eq!(import(cpu, "strncpy").unwrap(), dst);
+        assert_eq!(cpu.mem_read_as_vec(dst, 5).unwrap(), b"\xff\0\0\0\0");
+
+        // Zero-length copy must not dereference unmapped pointers.
+        cpu.reg_write(Reg::X0, 0).unwrap();
+        cpu.reg_write(Reg::X1, 0).unwrap();
+        cpu.reg_write(Reg::X2, 0).unwrap();
+        assert_eq!(import(cpu, "strncpy").unwrap(), 0);
+    }
+
+    #[test]
+    fn import_rejects_oversize_write_and_handles_guest_cstr_and_bind_bounds() {
+        let mut runtime = arm64();
+        let cpu = &mut runtime.cpu;
+        cpu.reg_write(Reg::X0, 69).unwrap();
+        cpu.reg_write(Reg::X1, 0).unwrap();
+        cpu.reg_write(Reg::X2, MAX_STATE_BYTES as u64 + 1).unwrap();
+        assert_eq!(import(cpu, "write").unwrap(), u64::MAX);
+        assert_eq!(i32::from_le_bytes(guest::read(cpu, ERRNO).unwrap()), 27);
+
+        // guest::cstr crosses a 4 KiB page boundary and respects exact limit.
+        cpu.mem_map(0x2000, 4096, Prot::READ | Prot::WRITE).unwrap();
+        let start = 0x2000 - 30;
+        let payload = [b'a'; 70];
+        cpu.mem_write(start, &payload).unwrap();
+        cpu.mem_write(start + 70, &[0]).unwrap();
+        assert_eq!(guest::cstr(cpu, start, 70).unwrap(), None);
+        assert_eq!(
+            guest::cstr(cpu, start, 71).unwrap().unwrap(),
+            payload.as_slice()
+        );
+        assert_eq!(
+            guest::cstr(cpu, u64::MAX - 1, 16),
+            Err(uc_error::READ_UNMAPPED)
+        );
+
+        // guest::bind rejects invalid size / overflow without mapping.
+        let empty = std::sync::Arc::new(std::collections::BTreeMap::new());
+        assert_eq!(
+            guest::bind(cpu, 0x3000, 0, empty.clone(), import),
+            Err(uc_error::ARG)
+        );
+        assert_eq!(
+            guest::bind(cpu, 0x3000, 2, empty.clone(), import),
+            Err(uc_error::ARG)
+        );
+        assert_eq!(
+            guest::bind(cpu, u64::MAX - 4, 16, empty, import),
+            Err(uc_error::ARG)
+        );
+
+        // Too many arguments fails before poisoning the runtime.
+        assert!(matches!(
+            guest::invoke(cpu, 0x1000, &[0; 9], guest::Stop::Return),
+            Err(Error::Invalid("too many arguments"))
+        ));
+        assert!(!cpu.get_data().poisoned());
+    }
+
+    #[test]
+    fn arm64_loop_stops_and_poisoned_runtime_cannot_continue() {
+        let mut runtime = arm64();
+        runtime.cpu.mem_write(0x1000, &[0, 0, 0, 0x14]).unwrap();
         assert_eq!(format!("{runtime:?}"), "Runtime { poisoned: false, .. }");
         assert!(matches!(
             guest::invoke(&mut runtime.cpu, 0x1000, &[], guest::Stop::Return),

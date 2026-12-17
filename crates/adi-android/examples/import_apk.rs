@@ -1,9 +1,9 @@
 //! Explicit offline import of the pinned Apple Music APK; never run at service startup.
 use adi_android::{FILES, Libraries};
-use anisette::protocol::verify_sha256;
+use anisette::binary::{MAX_BINARY_BYTES, verify_sha256};
 use std::{
     fs,
-    io::{Cursor, Read, Write},
+    io::{self, Cursor, Read},
     path::Path,
 };
 
@@ -16,10 +16,11 @@ fn import(apk: &Path, destination: &Path) -> Result<()> {
         return Err("destination must not exist".into());
     }
     let file = fs::File::open(apk)?;
-    if !file.metadata()?.is_file() || file.metadata()?.len() != APK_SIZE {
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.len() != APK_SIZE {
         return Err("unrecognized APK size or file type".into());
     }
-    let mut bytes = Vec::new();
+    let mut bytes = Vec::with_capacity(APK_SIZE as usize + 1);
     file.take(APK_SIZE + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 != APK_SIZE || !verify_sha256(&bytes, APK_HASH) {
         return Err("unrecognized APK hash".into());
@@ -31,26 +32,31 @@ fn import(apk: &Path, destination: &Path) -> Result<()> {
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     let temporary = tempfile::tempdir_in(parent)?;
-    for (name, expected) in FILES {
+    for (name, _) in FILES {
         let entry = archive.by_name(&format!("lib/arm64-v8a/{name}"))?;
-        let mut bytes = Vec::new();
-        entry.take(32 * 1024 * 1024 + 1).read_to_end(&mut bytes)?;
-        if bytes.len() > 32 * 1024 * 1024 || !verify_sha256(&bytes, expected) {
-            return Err("unrecognized extracted library".into());
-        }
         let mut output = fs::File::create_new(temporary.path().join(name))?;
-        output.write_all(&bytes)?;
+        io::copy(&mut entry.take(MAX_BINARY_BYTES + 1), &mut output)?;
         output.sync_all()?;
     }
+    drop(archive);
+    // The loader checks the size, digest and ELF layout of the files we publish.
     Libraries::open(temporary.path())?;
-    // Reserve the destination before publishing; competing imports cannot overwrite it.
-    fs::create_dir(destination)?;
-    if let Err(error) = fs::rename(temporary.path(), destination) {
-        let _ = fs::remove_dir(destination);
-        return Err(error.into());
-    }
     #[cfg(unix)]
-    fs::File::open(parent)?.sync_all()?;
+    {
+        // Reserve the destination before publishing; competing imports cannot overwrite it.
+        fs::create_dir(destination)?;
+        if let Err(error) = fs::rename(temporary.path(), destination) {
+            let _ = fs::remove_dir(destination);
+            return Err(error.into());
+        }
+        let _ = temporary.keep();
+        fs::File::open(parent)?.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    {
+        fs::rename(temporary.path(), destination)?;
+        let _ = temporary.keep();
+    }
     Ok(())
 }
 

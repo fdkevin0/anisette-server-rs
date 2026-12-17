@@ -60,11 +60,10 @@ impl Image {
             return Err(invalid("expected thin x86_64 Mach-O executable"));
         }
         let [count, size] = read::<[u32; 2]>(data, 16)?;
-        let commands = bytes(data, 32, size as usize)?;
+        let mut commands = bytes(data, 32, size as usize)?;
         if count > 1024 {
             return Err(invalid("too many load commands"));
         }
-        let mut offset = 0;
         let mut image = Self {
             segments: vec![],
             bindings: vec![],
@@ -72,23 +71,28 @@ impl Image {
         let mut streams = Vec::new();
         let mut mapped = 0;
         for _ in 0..count {
-            let [kind, size] = read::<[u32; 2]>(commands, offset)?;
+            let [kind, size] = read::<[u32; 2]>(commands, 0)?;
             if size < 8 || !size.is_multiple_of(8) {
                 return Err(invalid("invalid load command size"));
             }
-            let c = bytes(commands, offset, size as usize)?;
-            offset += c.len();
+            let c = commands
+                .split_off(..size as usize)
+                .ok_or(invalid("truncated image"))?;
             if kind == 0x19 {
+                if size < 72 {
+                    return Err(invalid("truncated segment command"));
+                }
                 let name = bytes(c, 8, 16)?
                     .pread::<&str>(0)
                     .map_err(|_| invalid("invalid segment name"))?;
+                let [address, size, file_offset, file_size] = read::<[u64; 4]>(c, 24)?;
                 let s = Segment {
                     name: name.to_owned(),
-                    address: read(c, 24)?,
-                    size: read(c, 32)?,
-                    file_offset: usize::try_from(read::<u64>(c, 40)?)
+                    address,
+                    size,
+                    file_offset: usize::try_from(file_offset)
                         .map_err(|_| invalid("file offset overflow"))?,
-                    file_size: usize::try_from(read::<u64>(c, 48)?)
+                    file_size: usize::try_from(file_size)
                         .map_err(|_| invalid("file size overflow"))?,
                     protection: read(c, 60)?,
                 };
@@ -102,12 +106,18 @@ impl Image {
                     {
                         return Err(invalid("invalid segment mapping"));
                     }
+                    let mapped_size = s
+                        .size
+                        .checked_next_multiple_of(4096)
+                        .ok_or(invalid("segment overflow"))?;
                     let end = s
                         .address
-                        .checked_add(s.size)
+                        .checked_add(mapped_size)
                         .ok_or(invalid("segment overflow"))?;
                     if image.segments.iter().any(|p| {
-                        p.name != "__PAGEZERO" && s.address < p.address + p.size && p.address < end
+                        p.name != "__PAGEZERO"
+                            && s.address < p.address + p.size.next_multiple_of(4096)
+                            && p.address < end
                     }) {
                         return Err(invalid("overlapping segments"));
                     }
@@ -121,13 +131,16 @@ impl Image {
                 }
                 image.segments.push(s);
             } else if kind == 0x22 || kind == 0x80000022 {
+                if size < 48 {
+                    return Err(invalid("truncated dyld info command"));
+                }
                 let [bind, weak, lazy] = read::<[[u32; 2]; 3]>(c, 16)?;
                 streams.extend([(bind, false), (weak, false), (lazy, true)]);
             } else if kind == 0x80000034 {
                 return Err(invalid("chained fixups unsupported"));
             }
         }
-        if offset != commands.len() {
+        if !commands.is_empty() {
             return Err(invalid("load command size mismatch"));
         }
         for ([offset, len], lazy) in streams {

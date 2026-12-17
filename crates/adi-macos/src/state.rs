@@ -1,31 +1,18 @@
 use crate::{BINARY_SHA256, Binary, Error, Runtime, filesystem::FileSystem};
-use anisette::protocol::StateSnapshot;
-use base64::{Engine, engine::general_purpose::STANDARD};
+use anisette::{guest::files, protocol::StateSnapshot};
 use std::collections::BTreeMap;
 
 const PROVIDER: &str = "macos-adid";
 const ROOT: &str = "/var/db/fpsd/adi/";
 
-fn filesystem(files: &BTreeMap<String, String>) -> Result<FileSystem, Error> {
-    if files.len() > 64 {
-        return Err("too many state files".into());
-    }
-    let mut fs = FileSystem::default();
-    for (path, encoded) in files {
-        if !FileSystem::valid_path(path) || !path.starts_with(ROOT) {
-            return Err("invalid state path".into());
-        }
-        let bytes = STANDARD
-            .decode(encoded)
-            .map_err(|_| "invalid state encoding")?;
-        let fd = fs
-            .open(path.clone(), 0x202)
-            .map_err(|_| "invalid state file")?;
-        fs.write(fd, &bytes)
+fn filesystem(files: BTreeMap<String, String>) -> Result<FileSystem, Error> {
+    let valid_path = |p: &str| FileSystem::valid_path(p) && p.starts_with(ROOT);
+    files::restore(files, valid_path, |fs: &mut FileSystem, path, bytes| {
+        let fd = fs.open(path, 0x202).map_err(|_| "invalid state file")?;
+        fs.write(fd, bytes)
             .map_err(|_| "state file exceeds limit")?;
-        fs.close(fd).map_err(|_| "state close failed")?;
-    }
-    Ok(fs)
+        fs.close(fd).map_err(|_| "state close failed".into())
+    })
 }
 
 impl Runtime {
@@ -36,13 +23,7 @@ impl Runtime {
     pub fn export_state(&self, identifier: [u8; 16]) -> Result<Vec<u8>, Error> {
         self.cpu.get_data().ensure_usable()?;
         let data = &self.cpu.get_data().os;
-        let files = data
-            .fs
-            .files
-            .iter()
-            .filter(|(p, _)| p.starts_with(ROOT))
-            .map(|(p, b)| (p.clone(), STANDARD.encode(b)))
-            .collect();
+        let files = files::snapshot(&data.fs.files, ROOT);
         StateSnapshot::encode(PROVIDER, BINARY_SHA256, identifier, data.host_uuid, files)
             .map_err(Error::Execution)
     }
@@ -52,7 +33,7 @@ impl Runtime {
     /// Returns an error for invalid state size, identity, version, binary hash, or files, or if backend initialization fails.
     pub fn restore(binary: &Binary, identifier: [u8; 16], bytes: &[u8]) -> Result<Self, Error> {
         let state = StateSnapshot::decode(bytes, PROVIDER, BINARY_SHA256, identifier)?;
-        let fs = filesystem(&state.files)?;
+        let fs = filesystem(state.files)?;
         let mut runtime = Self::new(binary)?;
         runtime.cpu.get_data_mut().os.host_uuid = state.host_uuid;
         runtime.cpu.get_data_mut().os.fs = fs;
@@ -62,8 +43,8 @@ impl Runtime {
 }
 #[cfg(test)]
 mod tests {
-    use super::{BINARY_SHA256, BTreeMap, PROVIDER, STANDARD, StateSnapshot, filesystem};
-    use base64::Engine as _;
+    use super::{BINARY_SHA256, BTreeMap, PROVIDER, StateSnapshot, filesystem};
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
     #[test]
     fn rejects_wrong_identity_backend_version_and_paths() {
         let bytes =
@@ -82,14 +63,16 @@ mod tests {
             )
             .is_err()
         );
-        for path in [
-            "/etc/passwd",
-            "/var/db/fpsd/adi/../x",
-            "/var/db/fpsd/adi//x",
-        ] {
+        let reject_path = |path: &str| {
             let files = BTreeMap::from([(path.into(), "AA==".into())]);
-            assert!(filesystem(&files).is_err());
-        }
+            assert!(matches!(
+                filesystem(files),
+                Err(super::Error::Execution("invalid state path"))
+            ));
+        };
+        reject_path("/etc/passwd");
+        reject_path("/var/db/fpsd/adi/../x");
+        reject_path("/var/db/fpsd/adi//x");
     }
     #[test]
     fn opaque_bytes_roundtrip_and_file_limits() {
@@ -101,14 +84,14 @@ mod tests {
             StateSnapshot::encode(PROVIDER, BINARY_SHA256, [1; 16], [2; 16], files.clone())
                 .unwrap();
         let parsed = StateSnapshot::decode(&encoded, PROVIDER, BINARY_SHA256, [1; 16]).unwrap();
-        assert_eq!(
-            filesystem(&parsed.files).unwrap().files["/var/db/fpsd/adi/test"],
-            [0, 255, 0, 128]
-        );
+        let restored = filesystem(parsed.files).unwrap();
+        assert_eq!(restored.files["/var/db/fpsd/adi/test"], [0, 255, 0, 128]);
+        // The virtual setup marker outside the ADI directory must stay out of the snapshot.
+        assert_eq!(super::files::snapshot(&restored.files, super::ROOT), files);
         files.insert(
             "/var/db/fpsd/adi/large".into(),
             STANDARD.encode(vec![0; 1024 * 1024 + 1]),
         );
-        assert!(filesystem(&files).is_err());
+        assert!(filesystem(files).is_err());
     }
 }

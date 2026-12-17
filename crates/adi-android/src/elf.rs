@@ -97,7 +97,8 @@ impl Image {
                 1027 => base,
                 _ => symbols[r.r_sym],
             };
-            let relocated = target.wrapping_add_signed(r.r_addend.unwrap_or(0));
+            let addend = r.r_addend.ok_or("unsupported ELF REL encoding")?;
+            let relocated = target.wrapping_add_signed(addend);
             memory[r.r_offset as usize..end as usize].copy_from_slice(&relocated.to_le_bytes());
         }
         memory.resize(memory.len().next_multiple_of(4096), 0);

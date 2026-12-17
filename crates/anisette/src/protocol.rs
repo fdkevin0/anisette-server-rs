@@ -22,6 +22,14 @@ pub const MAX_MESSAGE_BYTES: usize = MAX_STATE_BYTES.div_ceil(3) * 4 + 4096;
 pub const MAX_HEADER_BYTES: usize = 512;
 pub const MAX_SERIAL_BYTES: usize = 64;
 
+/// Every field passed to a native ADI operation must be nonempty and bounded.
+#[must_use]
+pub fn valid_adi_fields(fields: &[&[u8]]) -> bool {
+    fields
+        .iter()
+        .all(|field| (1..=MAX_FIELD_BYTES).contains(&field.len()))
+}
+
 /// Header metadata uses printable ASCII, including spaces.
 #[must_use]
 pub fn valid_header_value(value: &str, max_bytes: usize) -> bool {

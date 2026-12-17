@@ -35,16 +35,6 @@ impl Backend {
         }
     }
 
-    /// Standard V3 clients omit Apple's routing. The observed macOS value can vary by session.
-    pub const fn compiled_v3_fallback(self) -> NonZeroU64 {
-        NonZeroU64::new(match self {
-            Self::Android => 17_106_176,
-            Self::Windows => 84_215_040,
-            Self::Macos => 50_660_608,
-        })
-        .expect("compiled V3 routing must be nonzero")
-    }
-
     pub fn default_binary_path(self) -> &'static Path {
         Path::new(match self {
             Self::Android => "/assets",
@@ -54,17 +44,12 @@ impl Backend {
     }
 
     pub const fn compiled_profile(self) -> ClientInfo<'static> {
-        use adi_macos::provisioning as macos;
-        let (client_info, user_agent) = match self {
-            Self::Macos => (macos::CLIENT_INFO, macos::USER_AGENT),
-            Self::Android => (adi_android::CLIENT_INFO, adi_android::USER_AGENT),
+        match self {
+            Self::Macos => adi_macos::PROFILE,
+            Self::Android => adi_android::PROFILE,
             // Windows CoreADI comes from iTunes; GSA rejects `com.apple.akd` with HTML 403
             // for this anisette, and Windows CFNetwork omits the `Darwin/...` suffix.
-            Self::Windows => (adi_windows::CLIENT_INFO, adi_windows::USER_AGENT),
-        };
-        ClientInfo {
-            client_info,
-            user_agent,
+            Self::Windows => adi_windows::PROFILE,
         }
     }
 
@@ -90,7 +75,7 @@ impl Registry {
         default_assets: Arc<Assets>,
         state_dir: &Path,
         config: RuntimeConfig,
-    ) -> Result<Arc<Self>, String> {
+    ) -> provisioning::Result<Arc<Self>> {
         let default = default_assets.backend();
         let mut registry = Self::new(default, state_dir, config);
         registry.assets[default as usize] = OnceCell::with_value(default_assets);
@@ -130,23 +115,33 @@ impl Registry {
             .map(|worker| worker.sender.clone())
     }
 
-    pub fn v1_sender(&self, backend: Backend) -> Result<V1Sender, String> {
+    pub fn v1_sender(&self, backend: Backend) -> provisioning::Result<V1Sender> {
         self.workers[backend as usize]
             .get_or_try_init(|| V1Worker::start(self, backend))
             .map(|worker| worker.sender.clone())
-            .map_err(|e| e.to_string())
     }
 
     // Call after the async runtime has dropped all request and WebSocket tasks.
     pub fn shutdown(self: Arc<Self>) -> Result<(), &'static str> {
         let registry = Arc::into_inner(self).ok_or("server still in use")?;
-        for cell in registry.workers {
-            if let Some(V1Worker { sender, join }) = cell.into_inner() {
-                drop(sender);
-                join.join().map_err(|_| "V1 worker panicked")?;
+        // Collect join handles first so every worker's sender drops before waiting on any one.
+        let joins: Vec<_> = registry
+            .workers
+            .into_iter()
+            .filter_map(OnceCell::into_inner)
+            .map(|worker| worker.join)
+            .collect();
+        let mut panicked = false;
+        for join in joins {
+            if join.join().is_err() {
+                panicked = true;
             }
         }
-        Ok(())
+        if panicked {
+            Err("V1 worker panicked")
+        } else {
+            Ok(())
+        }
     }
 }
 
@@ -199,23 +194,19 @@ impl V1Worker {
         config: &RuntimeConfig,
         ready: &mpsc::SyncSender<Result<V1Sender, String>>,
     ) -> provisioning::Result<()> {
-        let open = |id, state: Option<&[u8]>| assets.device(id, state, config);
         let (mut device, saved) = match store.load()? {
-            Some((id, bytes, headers)) => (open(id, Some(&bytes))?, Some(headers)),
+            Some((id, bytes, headers)) => (assets.device(id, Some(&bytes), config)?, Some(headers)),
             None => {
                 let mut id = [0; 16];
                 getrandom::fill(&mut id).map_err(|_| "random source failed")?;
-                (open(id, None)?, None)
+                (assets.device(id, None, config)?, None)
             }
         };
         let headers = HeaderIdentity::with_profile(device.id, saved, assets.backend(), config);
         let save = |device: &Device| -> provisioning::Result<()> {
             Ok(store.save(device.id, &device.export_state()?, &headers)?)
         };
-        let ensure_provisioned = |device: &mut Device| -> provisioning::Result<()> {
-            if device.is_machine_provisioned()? {
-                return Ok(());
-            }
+        let provision = |device: &mut Device| -> provisioning::Result<()> {
             let profile = headers.provisioning_headers(&config.client_app_name);
             let (exchange, spim) = provisioning::Exchange::start_with_headers(device.id, profile)?;
             let cpim = device.start(&spim)?;
@@ -227,8 +218,9 @@ impl V1Worker {
             }
             save(device)
         };
-        ensure_provisioned(&mut device)?;
-        if device.routing()? == 0 {
+        if !device.is_machine_provisioned()? {
+            provision(&mut device)?;
+        } else if device.routing()? == 0 {
             return Err("saved device is not provisioned or has no routing".into());
         }
         let (sender, mut requests) = tokio::sync::mpsc::channel(4);
@@ -237,7 +229,9 @@ impl V1Worker {
             if reply.is_closed() {
                 continue;
             }
-            ensure_provisioned(&mut device)?;
+            if !device.is_machine_provisioned()? {
+                provision(&mut device)?;
+            }
             let (mid, otp) = device.request_otp()?;
             let routing = device.routing()?;
             if routing == 0 {
@@ -457,6 +451,9 @@ impl Device {
 impl ProvisioningContext for Device {
     type Error = DeviceError;
     fn start(&mut self, spim: &[u8]) -> provisioning::Result<Vec<u8>> {
+        if self.pending.is_some() {
+            return Err("provisioning session already active".into());
+        }
         let (cpim, session) = native!(self, start_provisioning(spim), macos: DSID)?;
         self.pending = Some(session);
         Ok(cpim)

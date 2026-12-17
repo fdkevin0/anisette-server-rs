@@ -3,6 +3,7 @@ use crate::{Binary, Error, filesystem::MAX_FILE, pe::IMPORT};
 use anisette::guest::{
     self, HEAP_SIZE,
     commands::{Library, Native},
+    optional_write,
 };
 use std::{
     borrow::Cow,
@@ -38,6 +39,9 @@ struct Env {
     last_error: u32,
 }
 impl Env {
+    fn tls_slot(&mut self, index: u32) -> Result<&mut Option<u64>, &'static str> {
+        self.tls.get_mut(index as usize).ok_or("invalid TLS slot")
+    }
     fn object(&mut self, id: u64) -> Option<&mut SyncObject> {
         self.handles.get_mut(&id).map(|h| &mut h.object)
     }
@@ -113,7 +117,14 @@ impl Runtime {
     }
 }
 fn stack_arg(cpu: &Cpu<'_>, index: u64) -> Result<u64, Error> {
-    let ptr = cpu.reg_read(Reg::RSP)? + 8 + index * 8;
+    let offset = index
+        .checked_mul(8)
+        .and_then(|n| n.checked_add(8))
+        .ok_or(uc_error::READ_UNMAPPED)?;
+    let ptr = cpu
+        .reg_read(Reg::RSP)?
+        .checked_add(offset)
+        .ok_or(uc_error::READ_UNMAPPED)?;
     Ok(u64::from_le_bytes(guest::read(cpu, ptr)?))
 }
 fn stack_pair(cpu: &Cpu<'_>) -> Result<(u64, u64), Error> {
@@ -124,8 +135,9 @@ fn wide(cpu: &Cpu<'_>, address: u64) -> Result<String, Error> {
         return Ok(String::new());
     }
     let mut chars = vec![];
-    for i in 0..512 {
-        let c = u16::from_le_bytes(guest::read(cpu, address + i * 2)?);
+    for i in 0..512u64 {
+        let ptr = address.checked_add(i * 2).ok_or(uc_error::READ_UNMAPPED)?;
+        let c = u16::from_le_bytes(guest::read(cpu, ptr)?);
         if c == 0 {
             return String::from_utf16(&chars).map_err(|_| "invalid Windows string".into());
         }
@@ -159,12 +171,12 @@ fn wide_result(cpu: &mut Cpu<'_>, units: impl Iterator<Item = u16>) -> Result<u6
     }
     Ok(encoded.len() as u64)
 }
-fn allocate(cpu: &mut Cpu<'_>, size: u64, zero: bool) -> Result<u64, Error> {
+fn allocate(cpu: &mut Cpu<'_>, flags: u64, size: u64) -> Result<u64, Error> {
     if size > HEAP_SIZE {
         return Err("Windows allocation too large".into());
     }
     let ptr = cpu.get_data_mut().heap.allocate(size, 16)?;
-    if zero {
+    if flags & 8 != 0 {
         cpu.mem_write(ptr, &vec![0; size as usize])?;
     }
     Ok(ptr)
@@ -173,12 +185,6 @@ fn set_last_error(cpu: &mut Cpu<'_>, code: u32) -> Result<u64, Error> {
     cpu.get_data_mut().os.last_error = code;
     Ok(0)
 }
-fn optional_write(cpu: &mut Cpu<'_>, ptr: u64, bytes: &[u8]) -> Result<(), uc_error> {
-    if ptr != 0 {
-        cpu.mem_write(ptr, bytes)?;
-    }
-    Ok(())
-}
 fn report_size(cpu: &mut Cpu<'_>, size: u64, data: &[u8]) -> Result<bool, Error> {
     let capacity = u32::from_le_bytes(guest::read(cpu, size)?);
     cpu.mem_write(size, &(data.len() as u32).to_le_bytes())?;
@@ -186,6 +192,7 @@ fn report_size(cpu: &mut Cpu<'_>, size: u64, data: &[u8]) -> Result<bool, Error>
 }
 fn import(cpu: &mut Cpu<'_>, name: &str) -> Result<u64, Error> {
     let [a, b, c, d] = guest::arguments(cpu)?;
+    let env = &mut cpu.get_data_mut().os;
     // Most Win32 calls return TRUE on success. Other return values are explicit.
     match name {
         "CreateMutexA" | "CreateEventA" => {
@@ -213,11 +220,11 @@ fn import(cpu: &mut Cpu<'_>, name: &str) -> Result<u64, Error> {
                 .find(|h| !env.handles.contains_key(h))
                 .ok_or("Windows handle limit")?;
             let object = if mutex {
-                SyncObject::Mutex(u32::from(b != 0))
+                SyncObject::Mutex(u32::from(b as u32 != 0))
             } else {
                 SyncObject::Event {
-                    manual: b != 0,
-                    signaled: c != 0,
+                    manual: b as u32 != 0,
+                    signaled: c as u32 != 0,
                 }
             };
             let handle = SyncHandle {
@@ -230,7 +237,6 @@ fn import(cpu: &mut Cpu<'_>, name: &str) -> Result<u64, Error> {
             return Ok(id);
         }
         "CloseHandle" => {
-            let env = &mut cpu.get_data_mut().os;
             if env.fs.close(a) {
                 return Ok(1);
             }
@@ -241,22 +247,21 @@ fn import(cpu: &mut Cpu<'_>, name: &str) -> Result<u64, Error> {
             }
         }
         "WaitForSingleObject" => {
-            match cpu.get_data_mut().os.object(a) {
-                None => return Err("invalid Windows handle".into()),
-                Some(SyncObject::Mutex(depth)) => {
+            match env.object(a).ok_or("invalid Windows handle")? {
+                SyncObject::Mutex(depth) => {
                     *depth = depth.checked_add(1).ok_or("mutex depth overflow")?;
                 }
-                Some(SyncObject::Event { manual, signaled }) if *signaled => *signaled = *manual,
+                SyncObject::Event { manual, signaled } if *signaled => *signaled = *manual,
                 _ if b as u32 != u32::MAX => return Ok(258),
                 _ => return Err("guest wait requires another thread".into()),
             }
             return Ok(0);
         }
-        "ReleaseMutex" => match cpu.get_data_mut().os.object(a) {
+        "ReleaseMutex" => match env.object(a) {
             Some(SyncObject::Mutex(depth)) if *depth > 0 => *depth -= 1,
             _ => return Err("invalid mutex release".into()),
         },
-        "SetEvent" | "ResetEvent" => match cpu.get_data_mut().os.object(a) {
+        "SetEvent" | "ResetEvent" => match env.object(a) {
             Some(SyncObject::Event { signaled, .. }) => *signaled = name == "SetEvent",
             _ => return Err("invalid event".into()),
         },
@@ -269,10 +274,11 @@ fn import(cpu: &mut Cpu<'_>, name: &str) -> Result<u64, Error> {
         "CryptReleaseContext" if a == 0xcafe => return Ok(1),
         "CryptReleaseContext" => return Err("invalid crypto handle".into()),
         "CryptGenRandom" => {
-            if a != 0xcafe || b > 1024 * 1024 {
+            let len = b as u32;
+            if a != 0xcafe || len > 1024 * 1024 {
                 return Err("invalid random request".into());
             }
-            let mut bytes = vec![0; b as usize];
+            let mut bytes = vec![0; len as usize];
             getrandom::fill(&mut bytes).map_err(|_| "host randomness unavailable")?;
             cpu.mem_write(c, &bytes)?;
         }
@@ -323,6 +329,7 @@ fn import(cpu: &mut Cpu<'_>, name: &str) -> Result<u64, Error> {
             return Ok(0);
         }
         "RegCloseKey" if a == 0xa000 || a == 0xa001 => return Ok(0),
+        "RegCloseKey" => return Err("invalid registry handle".into()),
         "GetVolumeInformationW" => {
             if a != 0 && !wide(cpu, a)?.eq_ignore_ascii_case("C:\\") {
                 return Err("unsupported volume".into());
@@ -374,12 +381,13 @@ fn import(cpu: &mut Cpu<'_>, name: &str) -> Result<u64, Error> {
             };
             optional_write(cpu, d, &(count as u32).to_le_bytes())?;
         }
-        "GetFileType" | "FlushFileBuffers" if cpu.get_data().os.fs.contains(a) => return Ok(1),
+        "GetFileType" | "FlushFileBuffers" if env.fs.contains(a) => return Ok(1),
+        "GetFileType" | "FlushFileBuffers" => return Err("invalid file handle".into()),
         "SetFilePointerEx" => {
-            let offset = cpu.get_data_mut().os.fs.seek(a, b as i64, d as u32)?;
+            let offset = env.fs.seek(a, b as i64, d as u32)?;
             optional_write(cpu, c, &(offset as u64).to_le_bytes())?;
         }
-        "SetEndOfFile" => cpu.get_data_mut().os.fs.truncate(a)?,
+        "SetEndOfFile" => env.fs.truncate(a)?,
         "DeleteFileW" => {
             let path = wide(cpu, a)?.to_ascii_lowercase();
             if let Err(code) = cpu.get_data_mut().os.fs.delete(&path) {
@@ -387,15 +395,14 @@ fn import(cpu: &mut Cpu<'_>, name: &str) -> Result<u64, Error> {
             }
         }
         "GetFileInformationByHandle" => {
-            let (size, file_id) = cpu.get_data().os.fs.info(a)?;
-            let mut info = [0u8; 52];
-            info[..4].copy_from_slice(&0x80u32.to_le_bytes());
-            info[28..32].copy_from_slice(&cpu.get_data().os.host_uuid[..4]);
-            info[36..40].copy_from_slice(&size.to_le_bytes());
-            info[40..44].copy_from_slice(&1u32.to_le_bytes());
-            info[44..48].copy_from_slice(&((file_id >> 32) as u32).to_le_bytes());
-            info[48..52].copy_from_slice(&(file_id as u32).to_le_bytes());
-            cpu.mem_write(b, &info)?;
+            let (size, file_id) = env.fs.info(a)?;
+            // BY_HANDLE_FILE_INFORMATION is a sequence of 13 little-endian DWORDs.
+            let mut info = [[0u8; 4]; 13];
+            info[0] = 0x80u32.to_le_bytes();
+            info[7].copy_from_slice(&env.host_uuid[..4]);
+            let fields = [size, 1, (file_id >> 32) as u32, file_id as u32];
+            info[9..].copy_from_slice(&fields.map(u32::to_le_bytes));
+            cpu.mem_write(b, info.as_flattened())?;
         }
         "GetCurrentDirectoryW" if a as u32 <= 3 => return Ok(4),
         "GetCurrentDirectoryW" => {
@@ -421,10 +428,8 @@ fn import(cpu: &mut Cpu<'_>, name: &str) -> Result<u64, Error> {
             }
             return Ok(count);
         }
+        "SHGetFolderPathW" if b & 0xff != 0x23 => return Err("unsupported guest folder".into()),
         "SHGetFolderPathW" => {
-            if b & 0xff != 0x23 {
-                return Err("unsupported guest folder".into());
-            }
             let out = stack_arg(cpu, 4)?;
             cpu.mem_write(out, &[0; 520])?;
             write_wide(cpu, out, "C:\\ProgramData")?;
@@ -484,7 +489,7 @@ fn import(cpu: &mut Cpu<'_>, name: &str) -> Result<u64, Error> {
             }
         }
         "GetProcessHeap" => return Ok(0x42),
-        "HeapAlloc" => return allocate(cpu, c, b & 8 != 0),
+        "HeapAlloc" => return allocate(cpu, b, c),
         "HeapFree" => cpu.get_data_mut().heap.release(c)?,
         "HeapSize" | "HeapReAlloc" => {
             let heap = &cpu.get_data().heap;
@@ -493,18 +498,18 @@ fn import(cpu: &mut Cpu<'_>, name: &str) -> Result<u64, Error> {
                 return Ok(old);
             }
             let bytes = cpu.mem_read_as_vec(c, old.min(d) as usize)?;
-            let new = allocate(cpu, d, b & 8 != 0)?;
+            let new = allocate(cpu, b, d)?;
             cpu.mem_write(new, &bytes)?;
             cpu.get_data_mut().heap.release(c)?;
             return Ok(new);
         }
         "GetCurrentProcessId" | "GetCurrentThreadId" => return Ok(1),
         "GetCurrentProcess" | "GetStdHandle" => return Ok(u64::MAX),
-        "GetLastError" => return Ok(cpu.get_data().os.last_error as u64),
+        "GetLastError" => return Ok(env.last_error.into()),
         "SetLastError" => return set_last_error(cpu, a as u32),
         "GetSystemTimeAsFileTime" | "QueryPerformanceCounter" => {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
+            let now = std::time::UNIX_EPOCH
+                .elapsed()
                 .map_err(|_| "invalid host clock")?;
             let mut value = now.as_nanos() as u64;
             if name == "GetSystemTimeAsFileTime" {
@@ -517,13 +522,11 @@ fn import(cpu: &mut Cpu<'_>, name: &str) -> Result<u64, Error> {
             cpu.mem_write(a, &[0; 16])?;
             return Ok(0);
         }
-        "InitializeCriticalSectionAndSpinCount" => {
-            cpu.mem_write(a, &[0; 40])?;
-        }
+        "InitializeCriticalSectionAndSpinCount" => cpu.mem_write(a, &[0; 40])?,
         // Each guest runs on one worker; no other thread can enter its critical sections.
         "EnterCriticalSection" | "LeaveCriticalSection" | "DeleteCriticalSection" => return Ok(0),
         "TlsAlloc" => {
-            let slots = &mut cpu.get_data_mut().os.tls;
+            let slots = &mut env.tls;
             if let Some((index, slot)) = slots.iter_mut().enumerate().find(|(_, s)| s.is_none()) {
                 *slot = Some(0);
                 return Ok(index as u64);
@@ -534,18 +537,14 @@ fn import(cpu: &mut Cpu<'_>, name: &str) -> Result<u64, Error> {
             slots.push(Some(0));
             return Ok(slots.len() as u64 - 1);
         }
-        "TlsGetValue" | "TlsSetValue" | "TlsFree" => {
-            let env = &mut cpu.get_data_mut().os;
-            let slot = env.tls.get_mut(a as usize).ok_or("invalid TLS slot")?;
-            match name {
-                "TlsSetValue" => *slot.as_mut().ok_or("freed TLS slot")? = b,
-                "TlsFree" => *slot = None,
-                _ => {
-                    let value = slot.ok_or("invalid TLS slot")?;
-                    env.last_error = 0;
-                    return Ok(value);
-                }
-            }
+        "TlsSetValue" => *env.tls_slot(a as u32)?.as_mut().ok_or("freed TLS slot")? = b,
+        "TlsFree" => {
+            env.tls_slot(a as u32)?.take().ok_or("freed TLS slot")?;
+        }
+        "TlsGetValue" => {
+            let value = env.tls_slot(a as u32)?.ok_or("invalid TLS slot")?;
+            env.last_error = 0;
+            return Ok(value);
         }
         "IsDebuggerPresent" | "IsProcessorFeaturePresent" | "SetUnhandledExceptionFilter" => {
             return Ok(0);
@@ -572,10 +571,10 @@ fn import(cpu: &mut Cpu<'_>, name: &str) -> Result<u64, Error> {
         }
         "FreeLibrary" | "FreeEnvironmentStringsW" => return Ok(1),
         "GetACP" | "GetOEMCP" => return Ok(1252),
-        "IsValidCodePage" => return Ok(u64::from(a == 1252 || a == 65001)),
+        "IsValidCodePage" => return Ok(u64::from(matches!(a as u32, 1252 | 65001))),
         "GetModuleFileNameA" => {
             let path = b"C:\\Apple\\CoreADI.dll\0";
-            if c < path.len() as u64 {
+            if (c as u32 as usize) < path.len() {
                 return Err("module path buffer too small".into());
             }
             cpu.mem_write(b, path)?;
@@ -600,7 +599,7 @@ fn import(cpu: &mut Cpu<'_>, name: &str) -> Result<u64, Error> {
                 n @ 0..=4096 => cpu.mem_read_as_vec(c, n as usize)?,
                 _ => return Err("Windows conversion too large".into()),
             };
-            return match a {
+            return match a as u32 {
                 65001 => {
                     let text = str::from_utf8(&bytes).map_err(|_| "invalid UTF-8")?;
                     wide_result(cpu, text.encode_utf16())
@@ -611,7 +610,7 @@ fn import(cpu: &mut Cpu<'_>, name: &str) -> Result<u64, Error> {
         }
         "LCMapStringW" => {
             let count = d as u32;
-            let map = match (b, count) {
+            let map = match (b as u32, count) {
                 (0x100, 0..=4096) => str::to_lowercase,
                 (0x200, 0..=4096) => str::to_uppercase,
                 _ => return Err("unsupported locale mapping".into()),
@@ -620,13 +619,14 @@ fn import(cpu: &mut Cpu<'_>, name: &str) -> Result<u64, Error> {
             return wide_result(cpu, map(&input).encode_utf16());
         }
         "WideCharToMultiByte" => {
+            let codepage = a as u32;
             let input = match d as u32 {
                 u32::MAX => wide(cpu, c)? + "\0",
-                n @ 0..=4096 => utf16(cpu, c, n, b & 0x80 != 0)?,
+                n @ 0..=4096 => utf16(cpu, c, n, b as u32 & 0x80 != 0)?,
                 _ => return Err("conversion too large".into()),
             };
             let mut substituted = false;
-            let output: Cow<'_, [u8]> = match a {
+            let output: Cow<'_, [u8]> = match codepage {
                 65001 => input.as_bytes().into(),
                 0 | 1252 => input
                     .chars()
@@ -647,7 +647,7 @@ fn import(cpu: &mut Cpu<'_>, name: &str) -> Result<u64, Error> {
             let capacity = capacity as u32 as usize;
             if capacity != 0 {
                 // A short byte buffer receives only complete encoded characters.
-                let end = if a == 65001 {
+                let end = if codepage == 65001 {
                     input.floor_char_boundary(capacity)
                 } else {
                     capacity.min(output.len())
@@ -662,11 +662,14 @@ fn import(cpu: &mut Cpu<'_>, name: &str) -> Result<u64, Error> {
             return Ok(output.len() as u64);
         }
         "GetStringTypeW" => {
-            if a != 1 || c > 4096 {
+            let count = c as u32;
+            if a as u32 != 1 || count > 4096 {
                 return Err("unsupported character type request".into());
             }
-            for i in 0..c {
-                let raw = u16::from_le_bytes(guest::read(cpu, b + i * 2)?);
+            for i in 0..u64::from(count) {
+                let src = b.checked_add(i * 2).ok_or(uc_error::READ_UNMAPPED)?;
+                let dst = d.checked_add(i * 2).ok_or(uc_error::WRITE_UNMAPPED)?;
+                let raw = u16::from_le_bytes(guest::read(cpu, src)?);
                 let ch = char::from_u32(raw as u32).ok_or("invalid codepoint")?;
                 let flags: u16 = u16::from(ch.is_uppercase())
                     | (u16::from(ch.is_lowercase()) << 1)
@@ -678,7 +681,7 @@ fn import(cpu: &mut Cpu<'_>, name: &str) -> Result<u64, Error> {
                     | (u16::from(ch.is_ascii_hexdigit()) << 7)
                     | (u16::from(ch.is_alphabetic()) << 8)
                     | 0x200;
-                cpu.mem_write(d + i * 2, &flags.to_le_bytes())?;
+                cpu.mem_write(dst, &flags.to_le_bytes())?;
             }
         }
         _ => return Err(Error::UnsupportedImport(name.into())),
@@ -748,6 +751,23 @@ mod tests {
         .unwrap();
     }
     #[test]
+    fn rejected_exchange_cancels_the_original_session() {
+        use anisette::{protocol::OP_CANCEL_PROVISIONING, provisioning};
+        let mut runtime = artificial();
+        let session = 0xa1b2c3d4;
+        let rejected: provisioning::Result<provisioning::FinishData> = Err("rejected".into());
+        let error = anisette::finish_exchange!(runtime, session, rejected).unwrap_err();
+        assert_eq!(error.to_string(), "rejected");
+        assert_eq!(
+            runtime.cpu.reg_read(Reg::RCX).unwrap(),
+            u64::from(OP_CANCEL_PROVISIONING)
+        );
+        assert_eq!(
+            guest::read(&runtime.cpu, SCRATCH + 8).unwrap(),
+            session.to_be_bytes()
+        );
+    }
+    #[test]
     fn finish_uses_big_endian_fields_in_a_little_endian_dispatch_block() {
         let mut runtime = artificial();
         runtime
@@ -809,6 +829,19 @@ mod tests {
         assert!(matches!(super::wide(cpu, end - 1), Err(Error::Unicorn(_))));
     }
     #[test]
+    fn oversized_file_io_is_rejected_before_touching_handles_or_memory() {
+        let cpu = &mut artificial().cpu;
+        arguments(cpu, &[0, 0, 0x10_0001]);
+        assert!(matches!(
+            import(cpu, "ReadFile"),
+            Err(Error::Invalid("unsupported file IO"))
+        ));
+        assert!(matches!(
+            import(cpu, "WriteFile"),
+            Err(Error::Invalid("unsupported file IO"))
+        ));
+    }
+    #[test]
     fn named_events_share_state_until_the_last_close() {
         let cpu = &mut artificial().cpu;
         cpu.mem_write(SCRATCH, b"sync\0").unwrap();
@@ -867,6 +900,22 @@ mod tests {
         assert_eq!(guest::read(cpu, flag).unwrap(), [0; 4]);
     }
     #[test]
+    fn file_information_writes_the_file_index_high_word_first() {
+        let cpu = &mut artificial().cpu;
+        let env = &mut cpu.get_data_mut().os;
+        env.host_uuid[..4].copy_from_slice(b"ABCD");
+        let path = format!("{}snapshot.pb", crate::filesystem::ROOT);
+        let (id, _) = env.fs.open(path, 0xc0000000, 0, 2).unwrap();
+        env.fs.write(id, b"data").unwrap();
+        arguments(cpu, &[id, SCRATCH]);
+        assert_eq!(import(cpu, "GetFileInformationByHandle").unwrap(), 1);
+        // The path digest starts with 6e9ac717 d4c5ffe5. Win32 stores the second word first.
+        assert_eq!(
+            guest::read(cpu, SCRATCH + 28).unwrap(),
+            *b"ABCD\0\0\0\0\x04\0\0\0\x01\0\0\0\xd4\xc5\xff\xe5\x6e\x9a\xc7\x17"
+        );
+    }
+    #[test]
     fn win64_dword_arguments_and_conversion_capacity() {
         let mut runtime = artificial();
         let cpu = &mut runtime.cpu;
@@ -884,12 +933,35 @@ mod tests {
             [b'A', b'B', 0x55, 0x55]
         );
         let slot = import(cpu, "TlsAlloc").unwrap();
+        arguments(cpu, &[slot | (0xdead_u64 << 32), 42]);
+        assert_eq!(import(cpu, "TlsSetValue").unwrap(), 1);
+        assert_eq!(import(cpu, "TlsGetValue").unwrap(), 42);
         arguments(cpu, &[slot]);
         assert_eq!(import(cpu, "TlsFree").unwrap(), 1);
+        assert!(import(cpu, "TlsFree").is_err());
         assert!(import(cpu, "TlsSetValue").is_err());
         assert_eq!(import(cpu, "TlsAlloc").unwrap(), slot);
         assert_eq!(import(cpu, "TlsGetValue").unwrap(), 0);
         assert_eq!(import(cpu, "GetLastError").unwrap(), 0);
+        // Dirty upper 32 bits in Win64 DWORD length must not bypass buffer bounds.
+        arguments(cpu, &[0, SCRATCH, (1u64 << 32) | 8]);
+        assert!(matches!(
+            import(cpu, "GetModuleFileNameA"),
+            Err(Error::Invalid("module path buffer too small"))
+        ));
+        arguments(cpu, &[0]);
+        assert!(matches!(
+            import(cpu, "RegCloseKey"),
+            Err(Error::Invalid("invalid registry handle"))
+        ));
+        assert!(matches!(
+            import(cpu, "GetFileType"),
+            Err(Error::Invalid("invalid file handle"))
+        ));
+        assert!(matches!(
+            import(cpu, "FlushFileBuffers"),
+            Err(Error::Invalid("invalid file handle"))
+        ));
     }
     #[test]
     fn heap_reallocation_copies_only_requested_bytes() {

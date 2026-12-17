@@ -2,7 +2,7 @@
 pub mod commands;
 pub mod files;
 use crate::memory::{Heap, MemoryError};
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::BTreeMap, fmt, sync::Arc};
 use unicorn_engine::{
     Unicorn, uc_error,
     unicorn_const::{Arch, Mode, Prot},
@@ -20,22 +20,60 @@ macro_rules! guest_runtime {
         pub struct $name {
             $vis cpu: $cpu<'static>,
         }
-        impl ::std::fmt::Debug for $name {
-            fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        impl ::core::fmt::Debug for $name {
+            fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
                 f.debug_struct(stringify!($name))
                     .field("poisoned", &self.cpu.get_data().poisoned())
                     .finish_non_exhaustive()
             }
         }
-        impl From<&'static str> for $error {
+        impl ::core::convert::From<&'static str> for $error {
             fn from(message: &'static str) -> Self {
                 Self::$fault(message)
             }
         }
-        impl From<$crate::memory::MemoryError> for $error {
+        impl ::core::convert::From<$crate::memory::MemoryError> for $error {
             fn from(error: $crate::memory::MemoryError) -> Self {
                 Self::$fault(error.as_str())
             }
+        }
+    };
+}
+
+// Keep a distinct public error type for each backend, including image-specific failures.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! guest_error {
+    ($error:ident::$fault:ident $(, $($image:tt)*)?) => {
+        #[derive(::core::fmt::Debug, ::thiserror::Error)]
+        #[non_exhaustive]
+        pub enum $error {
+            #[error("{0}")]
+            $fault(&'static str),
+            #[error("could not read ADI binary: {0}")]
+            Io(#[from] ::std::io::Error),
+            #[error("ADI operation failed: {0}")]
+            Adi(i32),
+            #[error("emulation failed: {0}")]
+            Unicorn(#[from] ::unicorn_engine::uc_error),
+            #[error("unsupported import: {0}")]
+            UnsupportedImport(::std::string::String),
+            $($($image)*)?
+        }
+
+        #[cfg(test)]
+        #[test]
+        fn errors_preserve_causes_and_diagnostics() {
+            use ::std::{error::Error as _, io};
+            let message = "test permission denied";
+            let error = $error::Io(io::Error::new(io::ErrorKind::PermissionDenied, message));
+            assert_eq!(error.source().unwrap().to_string(), message);
+            assert!(error.to_string().contains(message));
+            assert!($error::Adi(-45061).to_string().contains("-45061"));
+            let import = $error::UnsupportedImport("test_symbol".into());
+            assert!(import.to_string().contains("test_symbol"));
+            let error = $error::Unicorn(::unicorn_engine::uc_error::ARG);
+            assert!(error.source().is_some());
         }
     };
 }
@@ -72,13 +110,23 @@ enum Status<E> {
     Fault(E),
 }
 
+impl<G: Guest> fmt::Debug for State<G> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("State")
+            .field("poisoned", &self.poisoned())
+            .field("heap", &self.heap)
+            .finish_non_exhaustive()
+    }
+}
+
 impl<G: Guest> State<G> {
+    #[must_use]
     pub fn poisoned(&self) -> bool {
         !matches!(self.status, Status::Ready)
     }
 
     /// # Errors
-    /// A failed call permanently invalidates both execution and state export.
+    /// An incomplete or faulting call permanently invalidates both execution and state export.
     pub fn ensure_usable(&self) -> Result<(), G::Error> {
         if self.poisoned() {
             return Err("runtime unusable after failed execution".into());
@@ -106,6 +154,17 @@ pub fn cpu<G: Guest>(os: G, regions: &[(u64, u64)]) -> Result<Cpu<'static, G>, G
     Ok(cpu)
 }
 
+fn hook<G: Guest>(
+    call: impl Fn(&mut Cpu<'_, G>, u64, u32) -> Result<(), G::Error>,
+) -> impl FnMut(&mut Cpu<'_, G>, u64, u32) {
+    move |cpu, address, size| {
+        if let Err(error) = call(cpu, address, size) {
+            cpu.get_data_mut().status = Status::Fault(error);
+            let _ = cpu.emu_stop();
+        }
+    }
+}
+
 /// Installs return instructions and dispatches imports by their relocated addresses.
 ///
 /// # Errors
@@ -117,27 +176,31 @@ pub fn bind<G: Guest, R: Into<Option<u64>>>(
     symbols: Arc<BTreeMap<u64, String>>,
     import: impl Fn(&mut Cpu<'_, G>, &str) -> Result<R, G::Error> + 'static,
 ) -> Result<(), uc_error> {
+    let stride = G::RET.len() as u64;
+    if stride == 0 || size == 0 || !size.is_multiple_of(stride) {
+        return Err(uc_error::ARG);
+    }
+    let count = usize::try_from(size / stride).map_err(|_| uc_error::ARG)?;
+    let end = start.checked_add(size - 1).ok_or(uc_error::ARG)?;
     cpu.mem_map(start, size, Prot::READ | Prot::WRITE)?;
-    cpu.mem_write(start, &G::RET.repeat(size as usize / G::RET.len()))?;
+    cpu.mem_write(start, &G::RET.repeat(count))?;
     cpu.mem_protect(start, size, Prot::READ | Prot::EXEC)?;
-    cpu.add_code_hook(start, start + size - 1, move |cpu, address, _| {
-        let result = (|| {
+    cpu.add_code_hook(
+        start,
+        end,
+        hook(move |cpu, address, _| {
             let name = symbols.get(&address).ok_or(G::UNKNOWN_IMPORT)?;
             if let Some(value) = import(cpu, name)?.into() {
                 cpu.reg_write(G::RESULT, value)?;
             }
             Ok(())
-        })();
-        if let Err(error) = result {
-            cpu.get_data_mut().status = Status::Fault(error);
-            let _ = cpu.emu_stop();
-        }
-    })?;
+        }),
+    )?;
     Ok(())
 }
 
 /// Only the daemon entry point may stop in the run loop instead of returning.
-#[derive(PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stop {
     Return,
     RunLoop,
@@ -209,6 +272,21 @@ pub fn read<const N: usize>(
     let mut bytes = [0; N];
     cpu.mem_read(address, &mut bytes)?;
     Ok(bytes)
+}
+
+/// Writes to a nullable output parameter.
+///
+/// # Errors
+/// Returns the guest memory fault for an invalid non-null address.
+pub fn optional_write(
+    cpu: &mut Unicorn<'_, impl Sized>,
+    ptr: u64,
+    bytes: &[u8],
+) -> Result<(), uc_error> {
+    if ptr != 0 {
+        cpu.mem_write(ptr, bytes)?;
+    }
+    Ok(())
 }
 
 /// Reads up to the first NUL without crossing an unmapped page after it.

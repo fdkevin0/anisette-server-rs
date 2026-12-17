@@ -1,9 +1,6 @@
 //! Device-only provisioning and state restoration check.
 use adi_android::{Libraries, Runtime};
-use anisette::{
-    protocol::{ClientInfo, Identifier},
-    provisioning::Exchange,
-};
+use anisette::{protocol::Identifier, provisioning::Exchange};
 fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let path = std::env::args_os()
         .nth(1)
@@ -13,23 +10,9 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     getrandom::fill(&mut id).map_err(|_| "random source failed")?;
     let identifier = Identifier::from_bytes(id);
     let mut runtime = Runtime::new(&libraries, identifier.clone(), None)?;
-    let (exchange, spim) = Exchange::start(
-        id,
-        ClientInfo {
-            client_info: adi_android::CLIENT_INFO,
-            user_agent: adi_android::USER_AGENT,
-        },
-    )?;
+    let (exchange, spim) = Exchange::start(id, adi_android::PROFILE)?;
     let (cpim, session) = runtime.start_provisioning(&spim)?;
-    let routing = exchange
-        .finish(&cpim)
-        .and_then(|finish| {
-            runtime.finish_provisioning(session, &finish.ptm, &finish.tk)?;
-            Ok(finish.routing)
-        })
-        .inspect_err(|_| {
-            let _ = runtime.cancel_provisioning(session);
-        })?;
+    let routing = anisette::finish_exchange!(runtime, session, exchange.finish(&cpim))?;
     assert!(runtime.is_machine_provisioned()?);
     println!(
         "Android routing from standard ptm/tk matches Apple: {}",

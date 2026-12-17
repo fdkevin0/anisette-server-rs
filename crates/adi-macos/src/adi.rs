@@ -4,6 +4,7 @@ use crate::{Error, Runtime};
 use anisette::protocol::{
     ADI_ERR_NOT_PROVISIONED, MAX_FIELD_BYTES, OP_CANCEL_PROVISIONING, OP_FINISH_PROVISIONING,
     OP_GET_ROUTING, OP_IS_PROVISIONED, OP_REQUEST_OTP, OP_SET_ROUTING, OP_START_PROVISIONING,
+    valid_adi_fields,
 };
 
 fn u32_be(input: &mut &[u8]) -> Result<u32, Error> {
@@ -17,10 +18,7 @@ fn vector(input: &mut &[u8]) -> Result<Vec<u8>, Error> {
     Ok(bytes.to_vec())
 }
 fn frame(code: u32, prefix: &[u8], fields: &[&[u8]]) -> Result<Vec<u8>, Error> {
-    if fields
-        .iter()
-        .any(|f| f.is_empty() || f.len() > MAX_FIELD_BYTES)
-    {
+    if !valid_adi_fields(fields) {
         return Err("invalid ADI input size".into());
     }
     let size = prefix.len() + fields.iter().map(|f| 4 + f.len()).sum::<usize>();
@@ -66,8 +64,9 @@ impl Runtime {
         let mut input = bytes.as_slice();
         let cpim = vector(&mut input)?;
         let session = u32_be(&mut input)?;
-        if cpim.is_empty() {
-            return Err(Error::Execution("empty CPIM"));
+        if cpim.is_empty() || cpim.len() > MAX_FIELD_BYTES || !input.is_empty() {
+            let _ = self.cancel_provisioning(session);
+            return Err(Error::Execution("invalid CPIM response"));
         }
         Ok((cpim, session))
     }
@@ -139,6 +138,10 @@ mod tests {
         assert!(vector(&mut &b"\xff\xff\xff\xff"[..]).is_err());
         assert_eq!(vector(&mut &b"\0\0\0\x05hello"[..]).unwrap(), b"hello");
         assert!(frame(1, &[], &[&vec![0; MAX_FIELD_BYTES + 1]]).is_err());
+        assert!(matches!(
+            frame(OP_FINISH_PROVISIONING, &[0; 4], &[b"valid", b""]),
+            Err(Error::Execution("invalid ADI input size"))
+        ));
     }
 
     #[test]

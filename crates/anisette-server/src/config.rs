@@ -55,9 +55,8 @@ impl RuntimeConfig {
         };
         let optional_header = |name: &str, limit| {
             let header = value(name)?;
-            if header
-                .as_ref()
-                .is_some_and(|s| !valid_header_value(s, limit))
+            if let Some(value) = &header
+                && !valid_header_value(value, limit)
             {
                 return Err(format!(
                     "{name} must contain 1 to {limit} printable ASCII bytes"
@@ -68,15 +67,13 @@ impl RuntimeConfig {
         let header = |name: &str, default: &str| {
             optional_header(name, MAX_HEADER_BYTES).map(|s| s.unwrap_or_else(|| default.to_owned()))
         };
-        let backend_config = |backend: Backend| -> Result<BackendConfig, String> {
+        let backend_config = |backend: Backend, fallback: &str| -> Result<BackendConfig, String> {
             let prefix = format!("ANISETTE_{}", backend.name().to_ascii_uppercase());
             let profile = backend.compiled_profile();
             let routing_name = format!("{prefix}_V3_ROUTING");
-            let v3_fallback = match value(&routing_name)? {
-                Some(s) => parse_decimal_routing(&s)
-                    .ok_or_else(|| format!("{routing_name} must be a positive decimal u64"))?,
-                None => backend.compiled_v3_fallback(),
-            };
+            let routing = value(&routing_name)?;
+            let v3_fallback = parse_decimal_routing(routing.as_deref().unwrap_or(fallback))
+                .ok_or_else(|| format!("{routing_name} must be a positive decimal u64"))?;
             Ok(BackendConfig {
                 client_info: header(&format!("{prefix}_CLIENT_INFO"), profile.client_info)?,
                 user_agent: header(&format!("{prefix}_USER_AGENT"), profile.user_agent)?,
@@ -84,9 +81,10 @@ impl RuntimeConfig {
             })
         };
         Ok(Self {
-            android: backend_config(Backend::Android)?,
-            macos: backend_config(Backend::Macos)?,
-            windows: backend_config(Backend::Windows)?,
+            // Standard V3 clients omit Apple's routing. The macOS value can vary by session.
+            android: backend_config(Backend::Android, "17106176")?,
+            macos: backend_config(Backend::Macos, "50660608")?,
+            windows: backend_config(Backend::Windows, "84215040")?,
             serial_override: optional_header("ANISETTE_SERIAL_NUMBER", MAX_SERIAL_BYTES)?,
             timezone: header("ANISETTE_TIMEZONE", "UTC")?,
             locale: header("ANISETTE_LOCALE", "en_US")?,

@@ -13,18 +13,32 @@ fn identifier_uses_uuid_byte_order_and_android_string_prefix() {
 }
 
 #[test]
+fn binary_hashes_require_lowercase_and_local_user_ids_use_uppercase() {
+    use anisette::{binary::verify_sha256, provisioning::local_user_id};
+    let digest = "374708fff7719dd5979ec875d56cd2286f6d3cf7ec317a3b25632aab28ec37bb";
+    let header = digest.to_ascii_uppercase();
+    assert!(verify_sha256(&[0; 16], digest));
+    assert!(!verify_sha256(&[0; 16], &header));
+    assert_eq!(local_user_id([0; 16]), header);
+}
+
+#[test]
 fn rejects_non_uuid_lengths_and_non_standard_base64() {
-    for length in [0, 1, 15, 17, 32] {
-        assert!(Identifier::decode(&STANDARD.encode(vec![0; length])).is_err());
-    }
-    for input in [
-        "!",
-        "ABEiM0RVZneImaq7zN3u_w==",
-        "ABEiM0RVZneImaq7zN3u/w",
-        " ABEiM0RVZneImaq7zN3u/w==",
-    ] {
-        assert!(Identifier::decode(input).is_err());
-    }
+    let reject = |input: &str| {
+        assert_eq!(
+            Identifier::decode(input).unwrap_err(),
+            InputError::InvalidIdentifier
+        );
+    };
+    reject("");
+    reject(&STANDARD.encode([0]));
+    reject(&STANDARD.encode([0; 15]));
+    reject(&STANDARD.encode([0; 17]));
+    reject(&STANDARD.encode([0; 32]));
+    reject("!");
+    reject("ABEiM0RVZneImaq7zN3u_w==");
+    reject("ABEiM0RVZneImaq7zN3u/w");
+    reject(" ABEiM0RVZneImaq7zN3u/w==");
 }
 
 #[test]
@@ -38,14 +52,16 @@ fn binary_size_limits_apply_before_and_after_decode() {
 
 #[test]
 fn json_rejects_wrong_fields_types_duplicates_and_oversize() {
-    for input in [
-        r#"{}"#,
-        r#"{"spim":5}"#,
-        r#"{"spim":"YQ==","spim":"Yg=="}"#,
-        r#"{"tk":"YQ=="}"#,
-    ] {
-        assert!(parse_message::<StartMessage>(input.as_bytes()).is_err());
-    }
+    let reject = |input: &[u8]| {
+        assert_eq!(
+            parse_message::<StartMessage>(input).unwrap_err(),
+            InputError::InvalidJson
+        );
+    };
+    reject(b"{}");
+    reject(br#"{"spim":5}"#);
+    reject(br#"{"spim":"YQ==","spim":"Yg=="}"#);
+    reject(br#"{"tk":"YQ=="}"#);
     assert!(matches!(
         parse_message::<Value>(&vec![b' '; MAX_MESSAGE_BYTES + 1]),
         Err(InputError::TooLarge)
@@ -76,52 +92,35 @@ fn maximum_state_roundtrips_through_provisioning_and_headers() {
 
 #[test]
 fn server_messages_match_wire_contract() {
-    let cases = [
-        (
-            ServerMessage::GiveIdentifier,
-            json!({"result":"GiveIdentifier"}),
-        ),
-        (
-            ServerMessage::GiveStartProvisioningData,
-            json!({"result":"GiveStartProvisioningData"}),
-        ),
-        (
-            ServerMessage::GiveEndProvisioningData { cpim: "YQ==" },
-            json!({"result":"GiveEndProvisioningData","cpim":"YQ=="}),
-        ),
-        (
-            ServerMessage::ProvisioningSuccess { adi_pb: "Yg==" },
-            json!({"result":"ProvisioningSuccess","adi_pb":"Yg=="}),
-        ),
-        (
-            ServerMessage::InvalidIdentifier,
-            json!({"result":"InvalidIdentifier"}),
-        ),
-        (ServerMessage::Timeout, json!({"result":"Timeout"})),
-        (
-            ServerMessage::StartProvisioningError { message: "failed" },
-            json!({"result":"StartProvisioningError","message":"failed"}),
-        ),
-        (
-            ServerMessage::EndProvisioningError { message: "failed" },
-            json!({"result":"EndProvisioningError","message":"failed"}),
-        ),
-        (
-            ServerMessage::GetHeadersError { message: "failed" },
-            json!({"result":"GetHeadersError","message":"failed"}),
-        ),
-        (
-            ServerMessage::Headers {
-                otp: "YQ==",
-                machine_id: "Yg==",
-                routing: "123",
-            },
-            json!({"result":"Headers","X-Apple-I-MD":"YQ==","X-Apple-I-MD-M":"Yg==","X-Apple-I-MD-RINFO":"123"}),
-        ),
+    let messages = [
+        ServerMessage::GiveIdentifier,
+        ServerMessage::GiveStartProvisioningData,
+        ServerMessage::GiveEndProvisioningData { cpim: "YQ==" },
+        ServerMessage::ProvisioningSuccess { adi_pb: "Yg==" },
+        ServerMessage::InvalidIdentifier,
+        ServerMessage::Timeout,
+        ServerMessage::StartProvisioningError { message: "failed" },
+        ServerMessage::EndProvisioningError { message: "failed" },
+        ServerMessage::GetHeadersError { message: "failed" },
+        ServerMessage::Headers {
+            otp: "YQ==",
+            machine_id: "Yg==",
+            routing: "123",
+        },
     ];
-    for (actual, expected) in cases {
-        assert_eq!(serde_json::to_value(actual).unwrap(), expected);
-    }
+    let expected = json!([
+        {"result":"GiveIdentifier"},
+        {"result":"GiveStartProvisioningData"},
+        {"result":"GiveEndProvisioningData","cpim":"YQ=="},
+        {"result":"ProvisioningSuccess","adi_pb":"Yg=="},
+        {"result":"InvalidIdentifier"},
+        {"result":"Timeout"},
+        {"result":"StartProvisioningError","message":"failed"},
+        {"result":"EndProvisioningError","message":"failed"},
+        {"result":"GetHeadersError","message":"failed"},
+        {"result":"Headers","X-Apple-I-MD":"YQ==","X-Apple-I-MD-M":"Yg==","X-Apple-I-MD-RINFO":"123"},
+    ]);
+    assert_eq!(serde_json::to_value(messages).unwrap(), expected);
     assert_eq!(
         serde_json::to_value(ClientInfo {
             client_info: "synthetic",

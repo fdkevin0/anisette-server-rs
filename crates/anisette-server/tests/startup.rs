@@ -21,3 +21,17 @@ fn invalid_environment_fails_before_backend_or_state_access() {
     );
     assert!(!state.exists());
 }
+
+#[test]
+fn invalid_listen_env_is_rejected_without_touching_state() {
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("state");
+    let result = Command::new(env!("CARGO_BIN_EXE_anisette-server"))
+        .env_clear()
+        .env("ANISETTE_LISTEN", "not-a-socket")
+        .env("ANISETTE_STATE_DIR", &state)
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert!(!state.exists());
+}

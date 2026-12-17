@@ -13,26 +13,16 @@ use anisette::binary::{read_binary, verify_sha256};
 use std::path::Path;
 
 pub use macho::{Bind, Image, Segment};
+pub use provisioning::PROFILE;
 pub const BINARY_SHA256: &str = "4b6b320f08edcf5d65ed1141399b76a8d9323fee2045c577c5d2f30f35a5dae1";
 pub use anisette::binary::MAX_BINARY_BYTES;
 
-#[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
-pub enum Error {
-    #[error("could not read ADI binary: {0}")]
-    Io(#[from] std::io::Error),
+anisette::guest_error! {
+    Error::Execution,
     #[error("ADI binary exceeds size limit")]
     TooLarge,
     #[error("unrecognized ADI binary SHA-256")]
     UnknownBuild,
-    #[error("ADI operation failed: {0}")]
-    Adi(i32),
-    #[error("{0}")]
-    Execution(&'static str),
-    #[error("unsupported import: {0}")]
-    UnsupportedImport(String),
-    #[error("emulation failed: {0}")]
-    Unicorn(#[from] unicorn_engine::uc_error),
     #[error("{0}")]
     InvalidImage(&'static str),
 }
@@ -79,27 +69,6 @@ impl Binary {
 #[cfg(test)]
 mod tests {
     use super::{Binary, Error, MAX_BINARY_BYTES};
-    #[test]
-    fn errors_preserve_causes_and_diagnostics() {
-        use std::error::Error as _;
-        let error = Error::Io(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            "test permission denied",
-        ));
-        assert_eq!(
-            error.source().unwrap().to_string(),
-            "test permission denied"
-        );
-        assert!(error.to_string().contains("test permission denied"));
-        assert!(Error::Adi(-45061).to_string().contains("-45061"));
-        assert!(
-            Error::UnsupportedImport("test_symbol".into())
-                .to_string()
-                .contains("test_symbol")
-        );
-        let error = Error::Unicorn(unicorn_engine::unicorn_const::uc_error::ARG);
-        assert!(error.source().is_some());
-    }
     #[test]
     fn unknown_build_never_reaches_parser() {
         assert!(matches!(

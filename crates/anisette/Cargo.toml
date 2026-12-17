@@ -17,6 +17,7 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 uuid = { version = "1.29", default-features = false }
+data-encoding.workspace = true
 sha2.workspace = true
 plist = "1.10"
 url = "2"

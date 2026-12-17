@@ -7,6 +7,10 @@ use anisette::{
 pub const CLIENT_INFO: &str =
     "<MacBookPro16,2> <Mac OS X;26.7.1;25G241> <com.apple.AuthKit/1 (com.apple.akd/1.0)>";
 pub const USER_AGENT: &str = "akd/1.0 CFNetwork/3860.100.1 Darwin/25.0.0";
+pub const PROFILE: ClientInfo<'static> = ClientInfo {
+    client_info: CLIENT_INFO,
+    user_agent: USER_AGENT,
+};
 /// Boots and provisions a new macOS device through an Apple exchange.
 ///
 /// # Errors
@@ -14,23 +18,9 @@ pub const USER_AGENT: &str = "akd/1.0 CFNetwork/3860.100.1 Darwin/25.0.0";
 pub fn provision(binary: &Binary, identifier: [u8; 16]) -> Result<Runtime> {
     let mut runtime = Runtime::new(binary)?;
     runtime.boot()?;
-    let (exchange, spim) = Exchange::start(
-        identifier,
-        ClientInfo {
-            client_info: CLIENT_INFO,
-            user_agent: USER_AGENT,
-        },
-    )?;
+    let (exchange, spim) = Exchange::start(identifier, PROFILE)?;
     let (cpim, session) = runtime.start_provisioning(DSID, &spim)?;
-    let routing = exchange
-        .finish(&cpim)
-        .and_then(|finish| {
-            runtime.finish_provisioning(session, &finish.ptm, &finish.tk)?;
-            Ok(finish.routing)
-        })
-        .inspect_err(|_| {
-            let _ = runtime.cancel_provisioning(session);
-        })?;
+    let routing = anisette::finish_exchange!(runtime, session, exchange.finish(&cpim))?;
     runtime.set_routing(DSID, routing)?;
     if !runtime.is_machine_provisioned(DSID)? {
         return Err("device is not provisioned".into());

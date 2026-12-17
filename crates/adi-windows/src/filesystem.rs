@@ -88,9 +88,6 @@ impl FileSystem {
         Ok((self.files[&h.path].len() as u32, u64::from_le_bytes(bytes)))
     }
     pub fn read(&mut self, id: u64, count: usize) -> Result<Vec<u8>, Error> {
-        if count > MAX_FILE {
-            return Err("file read exceeds limit".into());
-        }
         let h = self.handles.get_mut(&id).ok_or("invalid file handle")?;
         if h.access & READ == 0 {
             return Err("file not readable".into());

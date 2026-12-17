@@ -17,8 +17,9 @@ goblin = { workspace = true, features = ["pe64"] }
 sha2.workspace = true
 getrandom.workspace = true
 unicorn-engine = { workspace = true, features = ["arch_x86"] }
-base64.workspace = true
 
 [dev-dependencies]
+base64.workspace = true
+data-encoding.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true

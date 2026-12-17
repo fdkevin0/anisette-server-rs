@@ -65,6 +65,9 @@ impl FileSystem {
         if self.dirs.contains(&path) {
             return Err(21);
         }
+        if flags & 0x400 != 0 && flags & 3 == 0 {
+            return Err(9);
+        }
         if !self.files.contains_key(&path) {
             if flags & 0x200 == 0 {
                 return Err(2);
@@ -73,9 +76,6 @@ impl FileSystem {
             self.files.insert(path.clone(), vec![]);
         }
         if flags & 0x400 != 0 {
-            if flags & 3 == 0 {
-                return Err(9);
-            }
             self.files.get_mut(&path).ok_or(2)?.clear();
         }
         let fd = self.next_fd;
@@ -151,19 +151,13 @@ impl FileSystem {
         } else {
             self.files.get(path).ok_or(2)?.len()
         };
-        let mut crc = !0u32;
-        for b in path.bytes() {
-            crc ^= u32::from(b);
-            for _ in 0..8 {
-                crc = (crc >> 1) ^ if crc & 1 != 0 { 0xedb88320 } else { 0 };
-            }
-        }
+        let inode = 0x10000 + u64::from(crc32fast::hash(path.as_bytes()) & 0xfffff);
         let mut raw = [0u8; 144];
         raw[..4].copy_from_slice(&0x1000003u32.to_le_bytes());
         raw[4..6]
             .copy_from_slice(&((if dir { 0o040000u16 } else { 0o100000 }) | 0o755).to_le_bytes());
         raw[6..8].copy_from_slice(&(if dir { 2u16 } else { 1 }).to_le_bytes());
-        raw[8..16].copy_from_slice(&(0x10000 + u64::from(!crc & 0xfffff)).to_le_bytes());
+        raw[8..16].copy_from_slice(&inode.to_le_bytes());
         raw[16..20].copy_from_slice(&501u32.to_le_bytes());
         raw[20..24].copy_from_slice(&20u32.to_le_bytes());
         raw[96..104].copy_from_slice(&(size as u64).to_le_bytes());
@@ -215,6 +209,20 @@ mod tests {
         assert!(fs.read(fd, 1).unwrap().is_empty());
         fs.write(fd, b"c").unwrap();
         assert_eq!(fs.files[path], b"bc");
+    }
+    #[test]
+    fn stat_uses_the_guest_inode_for_files_and_directories() {
+        let mut fs = FileSystem::default();
+        assert_eq!(fs.open("/var/db/fpsd/adi/phantom".into(), 0x600), Err(9));
+        assert!(!fs.exists("/var/db/fpsd/adi/phantom"));
+        assert_eq!(
+            fs.stat("/var/db/.AppleSetupUser").unwrap()[8..16],
+            0xd4bc5u64.to_le_bytes()
+        );
+        assert_eq!(
+            fs.stat("/var/db/fpsd/adi").unwrap()[8..16],
+            0x47805u64.to_le_bytes()
+        );
     }
     #[test]
     fn paths_never_escape_or_alias() {

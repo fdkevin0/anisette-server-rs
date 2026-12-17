@@ -251,3 +251,30 @@ fn oversized_message_terminates_pending_session() {
     assert_eq!(reply["result"], "EndProvisioningError");
     assert_eq!(calls.borrow().cancel, 1);
 }
+#[test]
+fn backend_init_failure_and_oversized_outputs_are_rejected() {
+    let mut s = Session::<Fake>::default();
+    let message = br#"{"identifier":"ABEiM0RVZneImaq7zN3u/w=="}"#;
+    let reply = s.receive(message, |_| Err("SECRET_INIT")).unwrap();
+    assert_eq!(reply["result"], "StartProvisioningError");
+    assert!(!reply.to_string().contains("SECRET_INIT"));
+    assert!(s.is_closed());
+
+    static OVERSIZED: [u8; anisette::protocol::MAX_STATE_BYTES + 1] =
+        [0; anisette::protocol::MAX_STATE_BYTES + 1];
+    let calls = Rc::default();
+    let mut s = Session::default();
+    begin(&mut s, &calls, Ok(&OVERSIZED), STATE);
+    assert_eq!(start(&mut s)["result"], "StartProvisioningError");
+    assert_eq!(calls.borrow().cancel, 1);
+
+    let calls = Rc::default();
+    let mut s = Session::default();
+    begin(&mut s, &calls, CPIM, Ok(&OVERSIZED));
+    start(&mut s);
+    assert_eq!(
+        send(&mut s, json!({"ptm":"cA==","tk":"dA=="}))["result"],
+        "EndProvisioningError"
+    );
+    assert_eq!(calls.borrow().cancel, 0);
+}

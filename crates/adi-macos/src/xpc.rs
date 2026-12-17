@@ -5,6 +5,7 @@ use crate::{
     runtime::{Cpu, read_u64},
     stubs::cstr,
 };
+use anisette::guest;
 use std::{collections::BTreeMap, rc::Rc};
 // Guest reads and sent replies share the dictionary until the next write.
 pub(crate) type Dictionary = Rc<BTreeMap<String, Vec<u8>>>;
@@ -33,14 +34,12 @@ fn strtoul(s: &str, base: u64) -> Result<(u64, u64), Error> {
         _ => return Err(Error::Execution("invalid strtoul base")),
     };
     let len = s.find(|ch: char| !ch.is_digit(base)).unwrap_or(s.len());
-    if len == 0 {
-        return Ok((0, 0));
-    }
-    // The prefix contains only digits, so the only parse failure is overflow.
-    Ok((
-        u64::from_str_radix(&s[..len], base).unwrap_or(u64::MAX),
-        len as u64,
-    ))
+    let value = match &s[..len] {
+        "" => 0,
+        // A nonempty prefix of digits can only fail to parse on overflow.
+        digits => u64::from_str_radix(digits, base).unwrap_or(u64::MAX),
+    };
+    Ok((value, len as u64))
 }
 pub(crate) fn call(cpu: &mut Cpu<'_>, name: &str, args: [u64; 6]) -> Result<u64, Error> {
     let [a, b, c, d, ..] = args;
@@ -52,10 +51,10 @@ pub(crate) fn call(cpu: &mut Cpu<'_>, name: &str, args: [u64; 6]) -> Result<u64,
         Some(Object::Dictionary(fields)) => Ok(Rc::clone(fields)),
         _ => Err(Error::Execution("invalid XPC dictionary")),
     };
-    let result = match name {
+    Ok(match name {
         "xpc_connection_create_mach_service" => object(cpu, Object::Listener)?,
         "xpc_connection_set_event_handler" => {
-            let bytes: [u8; 48] = anisette::guest::read(cpu, b)?;
+            let bytes: [u8; 48] = guest::read(cpu, b)?;
             let p = cpu.get_data_mut().os.arena.object(48)?;
             cpu.mem_write(p, &bytes)?;
             let env = &mut cpu.get_data_mut().os;
@@ -80,9 +79,7 @@ pub(crate) fn call(cpu: &mut Cpu<'_>, name: &str, args: [u64; 6]) -> Result<u64,
             let len = bytes.len() as u64;
             let p = cpu.get_data_mut().os.arena.scratch(len + 8)?;
             cpu.mem_write(p, bytes)?;
-            if c != 0 {
-                cpu.mem_write(c, &len.to_le_bytes())?;
-            }
+            guest::optional_write(cpu, c, &len.to_le_bytes())?;
             p
         }
         "xpc_dictionary_set_data" if d > MAX_DATA => return Err("XPC data too large".into()),
@@ -104,17 +101,13 @@ pub(crate) fn call(cpu: &mut Cpu<'_>, name: &str, args: [u64; 6]) -> Result<u64,
             0
         }
         "xpc_dictionary_get_audit_token" => {
-            if b != 0 {
-                cpu.mem_write(b, AUDIT_TOKEN.map(u32::to_le_bytes).as_flattened())?;
-            }
+            guest::optional_write(cpu, b, AUDIT_TOKEN.map(u32::to_le_bytes).as_flattened())?;
             0
         }
         "audit_token_to_euid" => 501,
         "audit_token_to_au32" => {
             for (p, v) in args.into_iter().zip(AUDIT_TOKEN) {
-                if p != 0 {
-                    cpu.mem_write(p, &v.to_le_bytes())?;
-                }
+                guest::optional_write(cpu, p, &v.to_le_bytes())?;
             }
             0
         }
@@ -148,16 +141,12 @@ pub(crate) fn call(cpu: &mut Cpu<'_>, name: &str, args: [u64; 6]) -> Result<u64,
             1
         }
         "SecTaskCreateWithAuditToken" => cpu.get_data_mut().os.arena.object(32)?,
-        "SecTaskCopyValueForEntitlement" => {
-            if matches!(
-                lookup(b),
-                Some(Object::String(s)) if s == "adi-client" || s == "com.apple.private.adid"
-            ) {
+        "SecTaskCopyValueForEntitlement" => match lookup(b) {
+            Some(Object::String(s)) if s == "adi-client" || s == "com.apple.private.adid" => {
                 object(cpu, Object::String("1".into()))?
-            } else {
-                value("kCFBooleanTrue")?
             }
-        }
+            _ => value("kCFBooleanTrue")?,
+        },
         "proc_pidpath" => {
             let path = b"/System/Library/PrivateFrameworks/AuthKit.framework/Support/akd\0";
             if c < path.len() as u64 {
@@ -168,9 +157,7 @@ pub(crate) fn call(cpu: &mut Cpu<'_>, name: &str, args: [u64; 6]) -> Result<u64,
         }
         "strtoul" => {
             let (n, len) = strtoul(&cstr(cpu, a)?, c)?;
-            if b != 0 {
-                cpu.mem_write(b, &(a + len).to_le_bytes())?;
-            }
+            guest::optional_write(cpu, b, &(a + len).to_le_bytes())?;
             n
         }
         "CFURLCreateFromFileSystemRepresentation" if c > 4096 => return Err("URL too long".into()),
@@ -187,9 +174,10 @@ pub(crate) fn call(cpu: &mut Cpu<'_>, name: &str, args: [u64; 6]) -> Result<u64,
                 return Err(Error::Execution("invalid CFURL"));
             };
             let is_dir = os.fs.dirs.contains(path);
-            let key = os.cells.iter().find_map(|(name, &addr)| {
-                (read_u64(cpu, addr).ok() == Some(b)).then_some(name.as_str())
-            });
+            let key = os
+                .cells
+                .iter()
+                .find_map(|(&name, &addr)| (read_u64(cpu, addr).ok() == Some(b)).then_some(name));
             let output = match key {
                 Some("kCFURLIsDirectoryKey") if is_dir => value("kCFBooleanTrue")?,
                 Some("kCFURLIsDirectoryKey" | "kCFURLIsHiddenKey") => value("kCFBooleanFalse")?,
@@ -201,9 +189,10 @@ pub(crate) fn call(cpu: &mut Cpu<'_>, name: &str, args: [u64; 6]) -> Result<u64,
             cpu.mem_write(c, &output.to_le_bytes())?;
             1
         }
+        "CFErrorGetCode" | "CFErrorGetDomain" | "CSBackupIsItemExcluded" => 0,
+        "CFFileSecuritySetMode" | "CSBackupSetItemExcluded" | "CFURLSetResourcePropertyForKey" => 1,
         _ => crate::stubs::call(cpu, name, [a, b, c])?,
-    };
-    Ok(result)
+    })
 }
 
 #[cfg(test)]
