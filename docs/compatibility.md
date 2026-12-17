@@ -23,7 +23,7 @@ Clients such as AltServer and SideStore append paths to a queryless base URL. Se
 
 | Backend | Compiled HTTP profile | Compatibility notes |
 | --- | --- | --- |
-| Android | `arm64-v8a`, Android 14 (API 34), `com.apple.android.music/4.9.6`, CFNetwork/978.0.7 with Darwin/18.7.0 | If `ANISETTE_ANDROID_CLIENT_INFO` still specifies Windows, unset it and restart with the same state volume to avoid HTTP 401 during provisioning. |
+| Android | `arm64-v8a`, Android 14 (API 34), `com.apple.android.music/4.9.6`, CFNetwork/978.0.7 with Darwin/18.7.0 | Provisioning and standard V3 routing work, but Apple GrandSlam (`gsa.apple.com`) sign-in currently rejects Android ADI identities (`-80045`, `503`, or `-22410` reported upstream); prefer `macos` (V1 or explicit V3 routing) or `windows` (standard V3) for Apple Account sign-in. If `ANISETTE_ANDROID_CLIENT_INFO` still specifies Windows, unset it and restart with the same state volume to avoid HTTP 401 during provisioning. |
 | macOS | `MacBookPro16,2`, `Mac OS X;26.7.1;25G241`, CFNetwork/3860.100.1 with Darwin/25.0.0 | Preserve the literal `Mac OS X` spelling when customizing this profile. The compiled V3 routing fallback is experimental. |
 | Windows | Windows PC, `com.apple.iTunes/12.12.4.1`, CFNetwork/808.1.4 | The iTunes profile passed GrandSlam SRP and trusted-device 2FA. The Windows akd profile returned HTML 403. SMS 2FA with Windows client info returned HTTP 403 at `/auth/verify/phone`. |
 

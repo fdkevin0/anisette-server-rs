@@ -38,6 +38,8 @@ curl --disable --fail --location --proto '=https' --proto-redir '=https' \
 cargo run -p adi-macos --example inspect -- assets/local/CoreADI-26.x86_64
 ```
 
+To avoid relying on the third-party `sharebin.eu` host, you can extract the exact same binary directly from Apple's official macOS 26.7.1 (`25G241`) full installer on Apple's CDN (Software Update catalog product `142-28081`): extract `CoreADI.framework/Versions/A/adid` and thin it to the `x86_64` slice, which produces the same pinned SHA-256 (`4b6b320f08edcf5d65ed1141399b76a8d9323fee2045c577c5d2f30f35a5dae1`). Newer macOS 27 `adid` builds are not compatible with the pinned emulator.
+
 ## Windows (`CoreADI.dll`)
 
 Pinned build: iTunes **12.13.12.3** `x86_64` `CoreADI.dll` 4.17.0.0 ([manifests/windows-itunes-12.13.12.3.json](manifests/windows-itunes-12.13.12.3.json)).

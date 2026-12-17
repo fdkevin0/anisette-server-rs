@@ -15,5 +15,11 @@
   },
   "source_reference": "https://github.com/malmeloo/Anisette.py/pull/6",
   "download_method": "POST",
-  "source_description": "Backend author-provided reference binary; not an Apple-operated download host"
+  "source_description": "Backend author-provided reference binary; not an Apple-operated download host",
+  "apple_official_source": {
+    "catalog_product": "142-28081",
+    "os_version": "macOS 26.7.1 (25G241)",
+    "binary_path": "CoreADI.framework/Versions/A/adid (thinned to x86_64)",
+    "notes": "Produces the identical pinned SHA-256 without relying on sharebin.eu; macOS 27 adid builds are not compatible with this emulator"
+  }
 }

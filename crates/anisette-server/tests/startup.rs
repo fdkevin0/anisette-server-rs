@@ -79,3 +79,44 @@ fn invalid_v3_only_env_is_rejected_without_touching_state() {
     );
     assert!(!state.exists());
 }
+
+#[test]
+fn backend_env_selects_windows_backend_without_touching_state() {
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("state");
+    let fake_binary = root.path().join("CoreADI.dll");
+    std::fs::write(&fake_binary, b"not a valid windows binary").unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_anisette-server"))
+        .env_clear()
+        .env("ANISETTE_BACKEND", "windows")
+        .arg("--binary")
+        .arg(&fake_binary)
+        .arg("--state-dir")
+        .arg(&state)
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    let stderr = String::from_utf8(result.stderr).unwrap();
+    assert_eq!(stderr.trim(), "unrecognized Windows binary");
+    assert!(!state.exists());
+}
+
+#[test]
+fn invalid_backend_env_is_rejected_without_touching_state() {
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("state");
+    let result = Command::new(env!("CARGO_BIN_EXE_anisette-server"))
+        .env_clear()
+        .env("ANISETTE_BACKEND", "ios")
+        .arg("--state-dir")
+        .arg(&state)
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    let stderr = String::from_utf8(result.stderr).unwrap();
+    assert!(
+        stderr.contains("--backend"),
+        "expected --backend validation error, got: {stderr}"
+    );
+    assert!(!state.exists());
+}

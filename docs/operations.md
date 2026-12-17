@@ -32,7 +32,7 @@ For macOS ADI, pass `--backend macos --binary ./assets/local/CoreADI-26.x86_64`;
 
 | Setting | CLI / environment | Local default | Docker default |
 | --- | --- | --- | --- |
-| Backend | `--backend` | `android` | `android` |
+| Backend | `--backend` / `ANISETTE_BACKEND` | `android` | `android` |
 | Listener | `--listen` / `ANISETTE_LISTEN` | `127.0.0.1:6969` | `0.0.0.0:6969` |
 | State directory | `--state-dir` / `ANISETTE_STATE_DIR` | `data` | `/data` |
 | V3-only mode | `--v3-only` / `ANISETTE_V3_ONLY` | `false` | `false` |
@@ -74,7 +74,7 @@ Pass `--v3-only` (or set `ANISETTE_V3_ONLY=true`) to run without V1 state:
 - Startup skips opening `--state-dir` and does not contact Apple for V1 device provisioning, while `/v3/client_info`, `/v3/get_headers`, and `/v3/provisioning_session` remain available for all backends.
 - Suitable for ephemeral or stateless container hosts and public V3 test instances (still place public deployments behind a reverse proxy with rate limiting or access control).
 
-The repository includes a [Render Blueprint](../render.yaml) that deploys `ghcr.io/fdkevin0/anisette-server-rs:latest` on Render's Free plan with `ANISETTE_LISTEN=0.0.0.0:10000`, `ANISETTE_V3_ONLY=true`, and `/v3/client_info` as the health check path. Because image-backed Render services do not auto-redeploy on registry pushes, you can optionally configure a `RENDER_DEPLOY_HOOK` repository secret so the `publish` job in `.github/workflows/ci.yml` triggers a redeploy after publishing a new `main` image.
+The repository includes a [Render Blueprint](../render.yaml) that deploys `ghcr.io/fdkevin0/anisette-server-rs:latest` on Render's Free plan with `ANISETTE_BACKEND=windows`, `ANISETTE_LISTEN=0.0.0.0:10000`, `ANISETTE_V3_ONLY=true`, and `/v3/client_info` as the health check path (`windows` is selected by default so queryless V3 clients avoid Android GrandSlam sign-in rejections while keeping non-experimental V3 fallback routing; callers can still select `?backend=android` or `?backend=macos` per request). Because image-backed Render services do not auto-redeploy on registry pushes, you can optionally configure a `RENDER_DEPLOY_HOOK` repository secret so the `publish` job in `.github/workflows/ci.yml` triggers a redeploy after publishing a new `main` image.
 
 ### Docker Compose
 

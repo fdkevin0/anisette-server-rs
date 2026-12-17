@@ -19,7 +19,7 @@ use std::{
     about = "Rust anisette service with Android, macOS and Windows ADI backends"
 )]
 struct Args {
-    #[arg(long, value_enum, default_value = "android")]
+    #[arg(long, env = "ANISETTE_BACKEND", value_enum, default_value = "android")]
     backend: Backend,
     #[arg(long, env = "ANISETTE_LISTEN", default_value = "127.0.0.1:6969")]
     listen: SocketAddr,
@@ -137,6 +137,15 @@ mod tests {
     fn cli_defaults_and_validation() {
         let mut cmd = Args::command();
         cmd.build();
+        let backend_arg = cmd
+            .get_arguments()
+            .find(|a| a.get_id() == "backend")
+            .unwrap();
+        assert_eq!(backend_arg.get_default_values()[0], "android");
+        assert_eq!(
+            backend_arg.get_env().and_then(|v| v.to_str()),
+            Some("ANISETTE_BACKEND")
+        );
         let listen_default = cmd
             .get_arguments()
             .find(|a| a.get_id() == "listen")

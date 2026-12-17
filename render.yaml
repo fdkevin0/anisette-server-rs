@@ -7,6 +7,8 @@ services:
     plan: free
     healthCheckPath: /v3/client_info
     envVars:
+      - key: ANISETTE_BACKEND
+        value: "windows"
       - key: ANISETTE_LISTEN
         value: "0.0.0.0:10000"
       - key: ANISETTE_V3_ONLY
