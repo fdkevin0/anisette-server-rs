@@ -48,3 +48,6 @@ unimplemented = "warn"
 allow_attributes = "warn"
 allow_attributes_without_reason = "warn"
 wildcard_imports = "warn"
+
+[profile.release]
+strip = "symbols"

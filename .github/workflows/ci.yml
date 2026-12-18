@@ -16,20 +16,28 @@ concurrency:
 jobs:
   check:
     runs-on: ubuntu-latest
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - uses: actions/checkout@v7
+      - id: rust-cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          # Include root Cargo.toml (virtual workspace manifest omitted by rust-cache@v2) and ci.yml
+          # so profile/feature/command changes always miss cache and install native build tools.
+          shared-key: "check-debug0-${{ hashFiles('Cargo.toml', '.github/workflows/ci.yml') }}"
       - name: Install build dependencies
-        run: sudo apt-get update && sudo apt-get install -y cmake clang libclang-dev ninja-build
-      - uses: Swatinem/rust-cache@v2
+        if: steps.rust-cache.outputs.cache-hit != 'true'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake clang libclang-dev ninja-build
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
-      - run: cargo test --workspace --all-targets --all-features --locked
-      - run: cargo doc --workspace --no-deps --all-features --locked
+      - run: cargo test --profile dev --workspace --all-targets --all-features --locked
+      # Include a unique example so dev-dependency feature resolution matches clippy/test without example name collisions.
+      - run: cargo doc --workspace --no-deps --all-features --locked --lib --bins --example import_apk
         env:
           RUSTDOCFLAGS: -D warnings
 
   image:
-    needs: check
     if: github.event_name == 'push'
     strategy:
       fail-fast: false
@@ -60,8 +68,8 @@ jobs:
           context: .
           platforms: ${{ matrix.platform }}
           outputs: type=image,name=ghcr.io/${{ github.repository }},push-by-digest=true,name-canonical=true,push=true
-          cache-from: type=gha,scope=image-${{ matrix.arch }}
-          cache-to: type=gha,scope=image-${{ matrix.arch }},mode=max
+          cache-from: type=registry,ref=ghcr.io/${{ github.repository }}:buildcache-${{ matrix.arch }}
+          cache-to: type=registry,ref=ghcr.io/${{ github.repository }}:buildcache-${{ matrix.arch }},mode=max,image-manifest=true,oci-mediatypes=true,compression=zstd
       - name: Export digest
         run: |
           mkdir -p /tmp/digests
@@ -82,7 +90,7 @@ jobs:
           pkg="anisette-server-${TAG}-${TARGET}"
           mkdir -p "/tmp/release/${pkg}" /tmp/release-out
           docker buildx build --target binaries --platform "${{ matrix.platform }}" \
-            --cache-from "type=gha,scope=image-${{ matrix.arch }}" \
+            --cache-from "type=registry,ref=ghcr.io/${{ github.repository }}:buildcache-${{ matrix.arch }}" \
             --output "type=local,dest=/tmp/release/${pkg}" .
           chmod 0755 "/tmp/release/${pkg}/anisette-server" "/tmp/release/${pkg}/import_apk" "/tmp/release/${pkg}/import_itunes"
           cp LICENSE THIRD_PARTY_NOTICES.md README.md "/tmp/release/${pkg}/"
@@ -96,7 +104,7 @@ jobs:
           retention-days: 1
 
   publish:
-    needs: image
+    needs: [check, image]
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
     permissions:
@@ -110,7 +118,6 @@ jobs:
           path: /tmp/digests
           pattern: digests-*
           merge-multiple: true
-      - uses: docker/setup-buildx-action@v4
       - uses: docker/metadata-action@v6
         id: meta
         with:
