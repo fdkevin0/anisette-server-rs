@@ -1,6 +1,6 @@
 //! State-machine tests with a fake backend; these do not validate Apple provisioning or OTPs.
 use anisette::{
-    protocol::{EndMessage, MAX_MESSAGE_BYTES},
+    protocol::{EndMessage, HeadersRequest, Identifier, MAX_MESSAGE_BYTES},
     session::{ProvisioningContext, Session},
 };
 use serde_json::{Value, json};
@@ -100,6 +100,31 @@ fn handshake_is_ordered_and_success_drops_without_cancel() {
     let c = calls.borrow();
     assert_eq!((c.start, c.finish, c.cancel, c.drop), (1, 1, 0, 1));
     assert_eq!(c.routing, None);
+}
+
+#[test]
+fn hex_identifier_is_consistent_across_provisioning_and_headers() {
+    let hex = "00112233445566778899aabbccddeeff";
+    let expected = Identifier::decode("ABEiM0RVZneImaq7zN3u/w==").unwrap();
+    let mut session = Session::new();
+    let message = serde_json::to_vec(&json!({"identifier": hex})).unwrap();
+    let reply = session.receive::<_, ()>(&message, |id| {
+        assert_eq!(id, expected);
+        Ok(Fake {
+            calls: Rc::default(),
+            cpim: CPIM,
+            state: STATE,
+        })
+    });
+    assert_eq!(reply, Some(json!({"result":"GiveStartProvisioningData"})));
+    start(&mut session);
+    let finish = send(&mut session, json!({"ptm":"cA==","tk":"dA=="}));
+    let request: HeadersRequest = serde_json::from_value(json!({
+        "identifier": hex,
+        "adi_pb": finish["adi_pb"],
+    }))
+    .unwrap();
+    assert_eq!(request.decode().unwrap(), (expected, vec![0, 255]));
 }
 
 #[test]

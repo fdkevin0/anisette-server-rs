@@ -53,7 +53,7 @@ All four endpoints accept an optional `?backend=android|macos|windows` query par
 | --- | --- | --- |
 | `/` | `GET` | Returns Anisette V1 headers (`X-Apple-I-MD`, `X-Apple-I-MD-M`, `X-MMe-Client-Info`, etc.) using the server's persisted identity (`404` under `--v3-only`) |
 | `/v3/client_info` | `GET`, `HEAD` | Returns `client_info` and `user_agent` strings for V3 clients |
-| `/v3/get_headers` | `POST` | Generates V3 OTP headers from client-supplied Base64 `identifier` and `adi_pb` |
+| `/v3/get_headers` | `POST` | Generates V3 OTP headers from `identifier` (Base64 or hex) and `adi_pb` (Base64) |
 | `/v3/provisioning_session` | `GET` (WebSocket) | Interactive V3 device provisioning session |
 
 ## Documentation

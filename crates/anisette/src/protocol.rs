@@ -3,7 +3,10 @@ pub use crate::binary::verify_sha256;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fmt, num::NonZeroU64};
-use uuid::{Uuid, fmt::Hyphenated};
+use uuid::{
+    Uuid,
+    fmt::{Hyphenated, Simple},
+};
 
 pub const DSID: i64 = -2;
 pub const ADI_ERR_NOT_PROVISIONED: i32 = -45061;
@@ -176,14 +179,21 @@ impl Identifier {
         self.0.into_bytes()
     }
 
-    /// Decodes an identifier from its standard Base64 representation.
+    /// Decodes a V3 identifier from padded standard Base64 or unhyphenated hex.
+    /// The alphabets overlap, but 16 bytes encode to 24 or 32 characters respectively.
     ///
     /// # Errors
-    /// Returns an error unless standard Base64 decodes to exactly 16 bytes.
+    /// Returns an error unless the input encodes exactly 16 bytes in one of these formats.
     pub fn decode(encoded: &str) -> Result<Self, InputError> {
         let mut bytes = [0; 16];
-        match STANDARD.decode_slice(encoded, &mut bytes) {
-            Ok(16) => Ok(Self::from_bytes(bytes)),
+        match encoded.len() {
+            24 if STANDARD.decode_slice(encoded, &mut bytes) == Ok(16) => {
+                Ok(Self::from_bytes(bytes))
+            }
+            Simple::LENGTH => encoded
+                .parse::<Simple>()
+                .map(|uuid| Self(uuid.into_uuid()))
+                .map_err(|_| InputError::InvalidIdentifier),
             _ => Err(InputError::InvalidIdentifier),
         }
     }
@@ -251,7 +261,7 @@ impl HeadersRequest {
     /// Decodes the identifier and opaque state from a header request.
     ///
     /// # Errors
-    /// Returns an error for malformed Base64, an identifier other than 16 bytes, or empty or oversized state.
+    /// Returns an error for an invalid identifier or empty, oversized, or malformed Base64 state.
     pub fn decode(&self) -> Result<(Identifier, Vec<u8>), InputError> {
         Ok((
             Identifier::decode(&self.identifier)?,

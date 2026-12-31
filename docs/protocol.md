@@ -6,14 +6,14 @@ The HTTP and WebSocket routes follow [Dadoum/anisette-v3-server (`source/app.d`)
 | --- | --- | --- | --- |
 | `/` | `GET` | None | V1 headers JSON object |
 | `/v3/client_info` | `GET`, `HEAD` | None | `{"client_info":"...","user_agent":"..."}` |
-| `/v3/get_headers` | `POST` | `{"identifier":"<Base64>","adi_pb":"<Base64>"}` | `{"result":"Headers","X-Apple-I-MD":"...","X-Apple-I-MD-M":"...","X-Apple-I-MD-RINFO":"..."}` |
+| `/v3/get_headers` | `POST` | `{"identifier":"<Base64 or hex>","adi_pb":"<Base64>"}` | `{"result":"Headers","X-Apple-I-MD":"...","X-Apple-I-MD-M":"...","X-Apple-I-MD-RINFO":"..."}` |
 | `/v3/provisioning_session` | `GET` (WebSocket) | Interactive JSON handshake below | Interactive JSON handshake below |
 
 ## V3 provisioning handshake
 
 ```text
 server -> {"result":"GiveIdentifier"}
-client -> {"identifier":"<Base64 of 16 bytes>"}
+client -> {"identifier":"<Base64 or hex of 16 bytes>"}
 server -> {"result":"GiveStartProvisioningData"}
 client -> {"spim":"<Base64>"}
 server -> {"result":"GiveEndProvisioningData","cpim":"<Base64>"}
@@ -24,7 +24,7 @@ server closes connection
 
 ## Identifiers and state envelopes
 
-- `identifier` is standard padded Base64 encoding of 16 raw bytes. UUID formatting preserves byte order without Windows mixed-endian swapping. Android passes the first 16 characters of the uppercase hyphenated UUID string to ADI. The ADI `DSID` is `-2i64` (`0xfffffffffffffffe`).
+- `identifier` represents 16 raw bytes. Both V3 endpoints accept standard padded Base64 (as sent by `omnisette`) or unhyphenated hex (as sent by [SideSign](https://github.com/SideStore/SideSign/blob/a731c0d5a9a6617c7b385ae493e07ffb7f81cd5d/Sources/Anisette/RemoteAnisetteDataProvider.swift)). UUID formatting preserves byte order without Windows mixed-endian swapping. Android passes the first 16 characters of the uppercase hyphenated UUID string to ADI. The ADI `DSID` is `-2i64` (`0xfffffffffffffffe`).
 - `adi_pb` is Base64-encoded state stored opaquely by the V3 client:
   - `android`: raw `adi.pb` file bytes.
   - `macos`: JSON envelope (`provider: "macos-adid"`, `version: 1`) bundling virtual filesystem files.
@@ -45,7 +45,7 @@ The profile matches `/v3/client_info`. [Static header settings](operations.md#ru
 
 ## Validation and resource budgets
 
-- `identifier` must decode to exactly 16 bytes using canonical padded standard Base64.
+- `identifier` must be 24 characters of canonical padded standard Base64 decoding to exactly 16 bytes, or exactly 32 ASCII hex digits (case-insensitive). No other binary field accepts hex as an alternative encoding.
 - Binary provisioning fields (`spim`, `ptm`, `tk`) are bounded to 64 KiB decoded, and `adi_pb` is bounded to 3 MiB decoded; incoming WebSocket client messages are bounded to 256 KiB, while HTTP request bodies and outbound WebSocket state payloads are bounded to 4 MiB + 4 KiB (`413 Payload Too Large` on oversized HTTP bodies).
 - WebSocket upgrades reject browser `Origin` headers (`400 Bad Request`) to prevent cross-site WebSocket hijacking on loopback.
 - All HTTP responses include `Cache-Control: no-store` and `Implementation-Version: anisette-server-rs/<version>`.

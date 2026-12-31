@@ -13,6 +13,18 @@ fn identifier_uses_uuid_byte_order_and_android_string_prefix() {
 }
 
 #[test]
+fn hex_identifiers_decode_to_the_same_bytes_as_standard_base64() {
+    let expected = Identifier::decode("ABEiM0RVZneImaq7zN3u/w==").unwrap();
+    for hex in [
+        "00112233445566778899aabbccddeeff",
+        "00112233445566778899AABBCCDDEEFF",
+        "00112233445566778899AaBbCcDdEeFf",
+    ] {
+        assert_eq!(Identifier::decode(hex).unwrap().bytes(), expected.bytes());
+    }
+}
+
+#[test]
 fn binary_hashes_require_lowercase_and_local_user_ids_use_uppercase() {
     use anisette::{binary::verify_sha256, provisioning::local_user_id};
     let digest = "374708fff7719dd5979ec875d56cd2286f6d3cf7ec317a3b25632aab28ec37bb";
@@ -23,7 +35,7 @@ fn binary_hashes_require_lowercase_and_local_user_ids_use_uppercase() {
 }
 
 #[test]
-fn rejects_non_uuid_lengths_and_non_standard_base64() {
+fn rejects_malformed_identifiers_and_wrong_decoded_lengths() {
     let reject = |input: &str| {
         assert_eq!(
             Identifier::decode(input).unwrap_err(),
@@ -31,9 +43,14 @@ fn rejects_non_uuid_lengths_and_non_standard_base64() {
         );
     };
     reject("");
+    reject("00112233445566778899aabbccddeef");
+    reject("00112233445566778899aabbccddeeff0");
+    reject("00112233445566778899aabbccddeefg");
+    reject("00112233-4455-6677-8899-aabbccddeeff");
     reject(&STANDARD.encode([0]));
     reject(&STANDARD.encode([0; 15]));
     reject(&STANDARD.encode([0; 17]));
+    reject(&STANDARD.encode([0; 18]));
     reject(&STANDARD.encode([0; 32]));
     reject("!");
     reject("ABEiM0RVZneImaq7zN3u_w==");
